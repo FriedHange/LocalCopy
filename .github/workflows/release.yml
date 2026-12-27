@@ -36,13 +36,17 @@ jobs:
 
       - name: Sign Firefox XPI with Mozilla AMO (unlisted)
         id: amo_sign
-        if: ${{ secrets.AMO_JWT_ISSUER != '' && secrets.AMO_JWT_SECRET != '' }}
         env:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
-          node scripts/package-release.mjs --skip-build --sign
-          echo "signed=true" >> "$GITHUB_OUTPUT"
+          if [ -n "$AMO_JWT_ISSUER" ] && [ -n "$AMO_JWT_SECRET" ]; then
+            node scripts/package-release.mjs --skip-build --sign
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Skipping AMO signing (AMO_JWT_ISSUER / AMO_JWT_SECRET not configured)."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
