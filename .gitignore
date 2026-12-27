@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.impeccable/
+__pycache__/
+*.pyc
+*.log
+*.zip
+_tmp_*
+.DS_Store
+Thumbs.db

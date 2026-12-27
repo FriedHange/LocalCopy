@@ -1,0 +1,330 @@
+import { Zip, ZipDeflate, ZipPassThrough } from "fflate";
+import { ext } from "../shared/browser-api";
+import type { CaptureSession, CapturedResource, DomSnapshot, ExportOptions } from "../shared/types";
+import {
+  generateCaptureMapJs,
+  generateCaptureMapJson,
+  generateLocalBridgeJs,
+  type LocalCopyBridgeConfig
+} from "./bridge-generator";
+import { rewriteCss, rewriteHtml } from "./rewriter";
+import {
+  generateCustomEditsCss,
+  generateCustomEditsJs,
+  generateReadmeLocal,
+  generateServePy,
+  generateStartBat,
+  generateStartSh
+} from "./server-templates";
+import { buildUrlMap, normalizeUrl, sanitizePathSegment } from "./url-mapper";
+
+export interface AssembleExportParams {
+  session: CaptureSession;
+  resources: CapturedResource[];
+  domSnapshot: DomSnapshot;
+  options: ExportOptions;
+}
+
+export interface AssembledExport {
+  folderName: string;
+  files: Map<string, Uint8Array>;
+  fileCount: number;
+  totalBytes: number;
+}
+
+const ALREADY_COMPRESSED_EXTS = new Set([
+  "png", "jpg", "jpeg", "webp", "avif", "gif", "woff2", "mp4", "mp3", "ogg", "wasm", "zip", "gz"
+]);
+
+function buildFolderName(pageUrl: string, timestamp: number): string {
+  let host = "site";
+  try {
+    host = new URL(pageUrl).hostname.replace(/^www\./i, "");
+  } catch {
+    host = "site";
+  }
+  const safeHost = sanitizePathSegment(host).replace(/\./g, "-").slice(0, 40) || "site";
+  const d = new Date(timestamp);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `saved-${safeHost}-${y}${m}${day}`;
+}
+
+function isCssResource(resource: CapturedResource, localPath: string): boolean {
+  const mime = (resource.mimeType || "").toLowerCase();
+  return mime.includes("text/css") || localPath.toLowerCase().endsWith(".css");
+}
+
+function isAlreadyCompressed(filePath: string): boolean {
+  const lastDot = filePath.lastIndexOf(".");
+  if (lastDot < 0) return false;
+  return ALREADY_COMPRESSED_EXTS.has(filePath.slice(lastDot + 1).toLowerCase());
+}
+
+export async function assembleExportFiles(params: AssembleExportParams): Promise<AssembledExport> {
+  const { session, resources, domSnapshot, options } = params;
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+
+  const pageUrl = session.url || domSnapshot.url;
+  let parsedPage: URL;
+  try {
+    parsedPage = new URL(pageUrl);
+  } catch {
+    parsedPage = new URL("http://localhost/");
+  }
+
+  const normalizedPageUrl = normalizeUrl(pageUrl) ?? pageUrl;
+
+  // Exclude the main entry HTML from assets/pages since it is emitted as index.html.
+  const assetResources = resources.filter((res) => {
+    const norm = normalizeUrl(res.url, pageUrl);
+    const isHtml = (res.mimeType || "").toLowerCase().includes("text/html") || res.category === "html";
+    return !(isHtml && norm === normalizedPageUrl);
+  });
+
+  const urlMap = await buildUrlMap(assetResources, pageUrl);
+
+  const sourceHtml =
+    options.htmlMode === "original" && session.originalDocumentHtml?.trim()
+      ? session.originalDocumentHtml
+      : domSnapshot.renderedHtml;
+
+  const rewrittenHtml = rewriteHtml(sourceHtml, {
+    originalUrl: pageUrl,
+    urlMap,
+    adoptedStyles: options.htmlMode === "rendered" ? domSnapshot.adoptedStyles : domSnapshot.adoptedStyles,
+    disableExternalLinks: options.disableExternalLinks,
+    includeCustomEdits: options.includeCustomEdits
+  });
+
+  const bridgeConfig: LocalCopyBridgeConfig = {
+    originalOrigin: parsedPage.origin,
+    originalUrl: pageUrl,
+    originalPathname: parsedPage.pathname,
+    exactMap: urlMap.exactMap,
+    pathMap: urlMap.pathMap,
+    blockExternalRequests: options.blockExternalRequests,
+    disableExternalLinks: options.disableExternalLinks,
+    includeStorage: options.includeStorage,
+    localStorageSnapshot: options.includeStorage ? domSnapshot.localStorage : {},
+    sessionStorageSnapshot: options.includeStorage ? domSnapshot.sessionStorage : {}
+  };
+
+  const files = new Map<string, Uint8Array>();
+  files.set("index.html", encoder.encode(rewrittenHtml));
+  files.set("capture-map.js", encoder.encode(generateCaptureMapJs(bridgeConfig)));
+  files.set("capture-map.json", encoder.encode(generateCaptureMapJson(bridgeConfig)));
+  files.set("local-bridge.js", encoder.encode(generateLocalBridgeJs()));
+  files.set("serve.py", encoder.encode(generateServePy(session.title || domSnapshot.title)));
+  files.set("start-local.bat", encoder.encode(generateStartBat()));
+  files.set("start-local.sh", encoder.encode(generateStartSh()));
+  files.set(
+    "README-LOCAL.md",
+    encoder.encode(
+      generateReadmeLocal({
+        title: session.title || domSnapshot.title || parsedPage.hostname,
+        originalUrl: pageUrl,
+        capturedAt: new Date(session.startedAt).toISOString(),
+        disableExternalLinks: options.disableExternalLinks,
+        blockExternalRequests: options.blockExternalRequests,
+        includeStorage: options.includeStorage,
+        includeCustomEdits: options.includeCustomEdits
+      })
+    )
+  );
+
+  if (options.includeCustomEdits) {
+    files.set("custom-edits.css", encoder.encode(generateCustomEditsCss()));
+    files.set("custom-edits.js", encoder.encode(generateCustomEditsJs()));
+  }
+
+  for (const entry of urlMap.entries) {
+    const { resource, normalizedUrl, localPath } = entry;
+    if (isCssResource(resource, localPath)) {
+      const cssText = decoder.decode(resource.body);
+      const rewrittenCss = rewriteCss(cssText, normalizedUrl, localPath, urlMap);
+      files.set(localPath, encoder.encode(rewrittenCss));
+    } else {
+      // Binary-safe pass-through for images, tiles, fonts, media, WASM, and JS/JSON.
+      files.set(localPath, resource.body);
+    }
+  }
+
+  let totalBytes = 0;
+  for (const bytes of files.values()) {
+    totalBytes += bytes.byteLength;
+  }
+
+  return {
+    folderName: buildFolderName(pageUrl, session.startedAt || Date.now()),
+    files,
+    fileCount: files.size,
+    totalBytes
+  };
+}
+
+export async function exportToDirectory(
+  files: Map<string, Uint8Array>,
+  folderName: string,
+  onProgress?: (done: number, total: number, currentPath: string) => void
+): Promise<string> {
+  const picker = (window as unknown as { showDirectoryPicker?: (opts: { mode: string }) => Promise<FileSystemDirectoryHandle> })
+    .showDirectoryPicker;
+  if (typeof picker !== "function") {
+    throw new Error("Direct folder export is not supported in this browser. Use Download ZIP instead.");
+  }
+
+  const parentHandle = await picker({ mode: "readwrite" });
+  const rootHandle = await parentHandle.getDirectoryHandle(folderName, { create: true });
+  const dirCache = new Map<string, FileSystemDirectoryHandle>([["", rootHandle]]);
+
+  async function ensureDir(dirPath: string): Promise<FileSystemDirectoryHandle> {
+    const cached = dirCache.get(dirPath);
+    if (cached) return cached;
+    const parts = dirPath.split("/").filter(Boolean);
+    let current = rootHandle;
+    let built = "";
+    for (const part of parts) {
+      built = built ? `${built}/${part}` : part;
+      const existing = dirCache.get(built);
+      if (existing) {
+        current = existing;
+      } else {
+        current = await current.getDirectoryHandle(part, { create: true });
+        dirCache.set(built, current);
+      }
+    }
+    return current;
+  }
+
+  const entries = Array.from(files.entries());
+  for (let i = 0; i < entries.length; i++) {
+    const [relPath, bytes] = entries[i];
+    const slash = relPath.lastIndexOf("/");
+    const dirPath = slash >= 0 ? relPath.slice(0, slash) : "";
+    const fileName = slash >= 0 ? relPath.slice(slash + 1) : relPath;
+    const dirHandle = await ensureDir(dirPath);
+    const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
+    const writable = await fileHandle.createWritable();
+    await writable.write(bytes as BufferSource);
+    await writable.close();
+    onProgress?.(i + 1, entries.length, relPath);
+  }
+
+  return folderName;
+}
+
+const ZIP_CHUNK_SIZE = 256 * 1024;
+const ZIP_YIELD_BYTES = 512 * 1024;
+
+function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+export async function buildZipArchive(
+  files: Map<string, Uint8Array>,
+  folderName: string,
+  onProgress?: (done: number, total: number, label: string) => void
+): Promise<Uint8Array[]> {
+  const chunks: Uint8Array[] = [];
+  let zipError: Error | null = null;
+  let finished = false;
+
+  // Use streaming Zip + ZipDeflate/ZipPassThrough so fflate never spawns blob: Workers blocked by MV3 CSP.
+  const zipper = new Zip((err, data, final) => {
+    if (err) {
+      zipError = err;
+      return;
+    }
+    if (data && data.byteLength > 0) {
+      chunks.push(data);
+    }
+    if (final) {
+      finished = true;
+    }
+  });
+
+  const entries = Array.from(files.entries());
+  const total = entries.length;
+  let bytesSinceYield = 0;
+
+  for (let i = 0; i < total; i++) {
+    const [relPath, bytes] = entries[i];
+    const entryPath = `${folderName}/${relPath}`;
+    const stream = isAlreadyCompressed(relPath)
+      ? new ZipPassThrough(entryPath)
+      : new ZipDeflate(entryPath, { level: 6 });
+
+    zipper.add(stream);
+
+    if (bytes.byteLength === 0) {
+      stream.push(bytes, true);
+    } else {
+      for (let offset = 0; offset < bytes.byteLength; offset += ZIP_CHUNK_SIZE) {
+        const end = Math.min(offset + ZIP_CHUNK_SIZE, bytes.byteLength);
+        const slice = offset === 0 && end === bytes.byteLength ? bytes : bytes.subarray(offset, end);
+        const isLast = end >= bytes.byteLength;
+        stream.push(slice, isLast);
+        bytesSinceYield += slice.byteLength;
+        if (zipError) throw zipError;
+        if (!isLast && bytesSinceYield >= ZIP_YIELD_BYTES) {
+          bytesSinceYield = 0;
+          await yieldToEventLoop();
+        }
+      }
+    }
+
+    if (zipError) throw zipError;
+    onProgress?.(i + 1, total, `Compressing ${i + 1}/${total} files...`);
+
+    if ((i + 1) % 10 === 0 || bytesSinceYield >= ZIP_YIELD_BYTES) {
+      bytesSinceYield = 0;
+      await yieldToEventLoop();
+    }
+  }
+
+  zipper.end();
+  if (zipError) throw zipError;
+  if (!finished) {
+    throw new Error("ZIP archive failed to finalize.");
+  }
+
+  return chunks;
+}
+
+export async function exportToZip(
+  files: Map<string, Uint8Array>,
+  folderName: string,
+  onProgress?: (done: number, total: number, label: string) => void
+): Promise<string> {
+  onProgress?.(0, files.size, "Compressing files...");
+  const chunks = await buildZipArchive(files, folderName, onProgress);
+
+  const blob = new Blob(chunks as BlobPart[], { type: "application/zip" });
+  const blobUrl = URL.createObjectURL(blob);
+  const filename = `${folderName}.zip`;
+
+  onProgress?.(files.size, files.size, "Starting download...");
+  try {
+    if (ext?.downloads?.download) {
+      await ext.downloads.download({
+        url: blobUrl,
+        filename,
+        saveAs: true
+      });
+    } else {
+      const a = document.createElement("a");
+      a.href = blobUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }
+  } finally {
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 300_000);
+  }
+
+  return filename;
+}

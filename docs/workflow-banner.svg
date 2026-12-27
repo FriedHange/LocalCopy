@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 180" width="1200" height="180" role="img" aria-label="LocalCopy 4-step workflow: Capture and Auto-Load, Rewrite and Bridge, Export Bundle, Serve Locally">
+  <rect width="1200" height="180" rx="16" fill="#0f171e" stroke="#2c4050" stroke-width="1.5" />
+
+  <!-- Step 1 -->
+  <g transform="translate(24 24)">
+    <rect width="264" height="132" rx="12" fill="#16222c" stroke="#2c4050" stroke-width="1.2" />
+    <rect x="18" y="18" width="42" height="24" rx="12" fill="#112929" stroke="#265c59" stroke-width="1" />
+    <text x="39" y="34" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#2bb3ad">01</text>
+    <text x="18" y="70" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#e6eef4">Capture &amp; Auto-Load</text>
+    <text x="18" y="96" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#97aabc">DOM, network, workers,</text>
+    <text x="18" y="114" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#97aabc">and lazy-loaded assets</text>
+  </g>
+
+  <!-- Arrow 1 -->
+  <path d="M296 90h18m0 0-6-6m6 6-6 6" fill="none" stroke="#2bb3ad" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Step 2 -->
+  <g transform="translate(322 24)">
+    <rect width="264" height="132" rx="12" fill="#16222c" stroke="#2c4050" stroke-width="1.2" />
+    <rect x="18" y="18" width="42" height="24" rx="12" fill="#112929" stroke="#265c59" stroke-width="1" />
+    <text x="39" y="34" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#2bb3ad">02</text>
+    <text x="18" y="70" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#e6eef4">Rewrite &amp; Bridge</text>
+    <text x="18" y="96" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#97aabc">Local URLs, sprites, CSS</text>
+    <text x="18" y="114" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#97aabc">paths, offline fetch/XHR</text>
+  </g>
+
+  <!-- Arrow 2 -->
+  <path d="M594 90h18m0 0-6-6m6 6-6 6" fill="none" stroke="#2bb3ad" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Step 3 -->
+  <g transform="translate(620 24)">
+    <rect width="264" height="132" rx="12" fill="#16222c" stroke="#2c4050" stroke-width="1.2" />
+    <rect x="18" y="18" width="42" height="24" rx="12" fill="#112929" stroke="#265c59" stroke-width="1" />
+    <text x="39" y="34" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#2bb3ad">03</text>
+    <text x="18" y="70" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#e6eef4">Export Bundle</text>
+    <text x="18" y="96" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#97aabc">Editable local folder or</text>
+    <text x="18" y="114" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#97aabc">streaming ZIP archive</text>
+  </g>
+
+  <!-- Arrow 3 -->
+  <path d="M892 90h18m0 0-6-6m6 6-6 6" fill="none" stroke="#2bb3ad" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+
+  <!-- Step 4 -->
+  <g transform="translate(918 24)">
+    <rect width="258" height="132" rx="12" fill="#112929" stroke="#265c59" stroke-width="1.4" />
+    <rect x="18" y="18" width="42" height="24" rx="12" fill="#16222c" stroke="#2bb3ad" stroke-width="1" />
+    <text x="39" y="34" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#9ce0dd">04</text>
+    <text x="18" y="70" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#e6eef4">Serve Locally</text>
+    <text x="18" y="96" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" fill="#9ce0dd">One-click launcher at</text>
+    <text x="18" y="114" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" fill="#e6eef4">http://127.0.0.1:8000</text>
+  </g>
+</svg>

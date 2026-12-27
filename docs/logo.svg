@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="LocalCopy Logo">
+  <defs>
+    <linearGradient id="lc-tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f1b26" />
+      <stop offset="100%" stop-color="#192b3a" />
+    </linearGradient>
+    <linearGradient id="lc-folder" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#22b1ab" />
+      <stop offset="100%" stop-color="#149191" />
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="23" fill="url(#lc-tile)" stroke="#2c4050" stroke-width="2" />
+  <rect x="26" y="33" width="36" height="15" rx="4" fill="url(#lc-folder)" />
+  <rect x="27" y="42" width="74" height="54" rx="7" fill="url(#lc-folder)" />
+  <rect x="58.5" y="52.5" width="11" height="24" rx="2.5" fill="#f4fbfb" />
+  <path d="M48 69.5h32L64 84Z" fill="#f4fbfb" />
+  <rect x="46.5" y="83.5" width="35" height="5.6" rx="2.2" fill="#f4fbfb" />
+</svg>
