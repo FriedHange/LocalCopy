@@ -164,4 +164,60 @@ describe("rewriter", () => {
     expect(out).toContain('url("data:font/woff2;base64,AAA")');
     expect(out).toContain("url(../assets/images/logo.png)");
   });
+
+  it("rewrites multi-page links preserving hash, nested page root prefix, Declarative Shadow DOM, iframe srcdoc, and removedSelectors", () => {
+    const pageMap: Record<string, string> = {
+      "https://map.example.com/": "index.html",
+      "/": "index.html",
+      "https://map.example.com/guides/bosses": "pages/guides/bosses.html",
+      "/guides/bosses": "pages/guides/bosses.html"
+    };
+
+    const html = `<!DOCTYPE html><html><head><link rel="stylesheet" href="/css/app.css"></head><body>
+      <div id="cookie-banner">Banner</div>
+      <a id="home-link" href="/#top">Home</a>
+      <a id="out-link" href="https://external.org/ads">Ads</a>
+      <my-widget><template shadowrootmode="open"><img src="/assets/logo.png"><a href="/#shadow-sec">Shadow Home</a></template></my-widget>
+      <iframe id="embed" srcdoc='<!DOCTYPE html><html><body><img src="/assets/logo.png"></body></html>'></iframe>
+    </body></html>`;
+
+    const out = rewriteHtml(html, {
+      originalUrl: "https://map.example.com/guides/bosses",
+      localFilePath: "pages/guides/bosses.html",
+      urlMap,
+      pageMap,
+      removedSelectors: ["#cookie-banner"],
+      disableExternalLinks: true,
+      includeCustomEdits: true
+    });
+
+    const doc = new DOMParser().parseFromString(out, "text/html");
+    expect(doc.getElementById("cookie-banner")).toBeNull();
+    expect(doc.querySelector('style[data-localcopy-cleaner="true"]')?.textContent).toContain(
+      "#cookie-banner { display: none !important; }"
+    );
+
+    const headScripts = Array.from(doc.head.querySelectorAll("script"));
+    expect(headScripts[0].textContent).toContain('window.__LOCALCOPY_ROOT_PREFIX__="../../"');
+    expect(headScripts[1].getAttribute("src")).toBe("../../capture-map.js");
+    expect(headScripts[2].getAttribute("src")).toBe("../../local-bridge.js");
+    expect(doc.querySelector('link[href="../../css/app.css"]')).not.toBeNull();
+
+    // Internal captured page link stays enabled and preserves hash.
+    const homeLink = doc.getElementById("home-link")!;
+    expect(homeLink.getAttribute("href")).toBe("../../index.html#top");
+    expect(homeLink.hasAttribute("data-localcopy-disabled")).toBe(false);
+
+    // Outbound link still neutralized.
+    expect(doc.getElementById("out-link")!.getAttribute("data-localcopy-disabled")).toBe("true");
+
+    // Declarative Shadow DOM template content rewritten.
+    const tpl = doc.querySelector("template") as HTMLTemplateElement;
+    expect(tpl.content.querySelector("img")?.getAttribute("src")).toBe("../../assets/images/logo.png");
+    expect(tpl.content.querySelector("a")?.getAttribute("href")).toBe("../../index.html#shadow-sec");
+
+    // iframe srcdoc recursively rewritten.
+    const srcdoc = doc.getElementById("embed")!.getAttribute("srcdoc")!;
+    expect(srcdoc).toContain("../../assets/images/logo.png");
+  });
 });

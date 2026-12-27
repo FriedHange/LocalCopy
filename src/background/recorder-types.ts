@@ -1,10 +1,15 @@
+import { hashRequestBodySync } from "../core/request-key";
 import type { CapturedResource } from "../shared/types";
+
+export { hashRequestBodySync };
 
 export interface RecorderCallbacks {
   onResource: (resource: CapturedResource) => Promise<void>;
   onDocumentHtml: (html: string, url: string) => void;
   onDetached?: (reason: string) => void;
+  onFiltered?: (url: string) => void;
   sessionOrigin?: string;
+  filterTrackers?: boolean;
 }
 
 export interface NetworkRecorder {
@@ -70,15 +75,49 @@ export function stripMimeParams(mimeType: string): string {
 }
 
 export async function hashRequestBody(body: string | undefined): Promise<string> {
-  if (!body) return "";
-  const encoded = new TextEncoder().encode(body);
-  const digest = await crypto.subtle.digest("SHA-256", encoded);
-  const bytes = new Uint8Array(digest);
-  let hex = "";
-  for (let i = 0; i < 4; i++) {
-    hex += bytes[i].toString(16).padStart(2, "0");
+  return hashRequestBodySync(body);
+}
+
+export function serializeFirefoxRequestBody(requestBody: any): string {
+  if (!requestBody || typeof requestBody !== "object") return "";
+
+  if (Array.isArray(requestBody.raw) && requestBody.raw.length > 0) {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    for (const part of requestBody.raw) {
+      if (!part?.bytes) continue;
+      const view =
+        part.bytes instanceof Uint8Array
+          ? part.bytes
+          : new Uint8Array(part.bytes as ArrayBuffer);
+      chunks.push(view);
+      total += view.byteLength;
+    }
+    if (total > 0) {
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        merged.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return new TextDecoder("utf-8", { fatal: false }).decode(merged);
+    }
   }
-  return hex;
+
+  if (requestBody.formData && typeof requestBody.formData === "object") {
+    const params = new URLSearchParams();
+    const keys = Object.keys(requestBody.formData).sort();
+    for (const key of keys) {
+      const vals = requestBody.formData[key];
+      if (!Array.isArray(vals)) continue;
+      for (const v of vals) {
+        params.append(key, String(v ?? ""));
+      }
+    }
+    return params.toString();
+  }
+
+  return "";
 }
 
 export function createIdleWaiter(

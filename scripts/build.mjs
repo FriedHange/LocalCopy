@@ -9,6 +9,8 @@ const rootDir = resolve(__dirname, "..");
 const distDir = resolve(rootDir, "dist");
 const stagingDir = resolve(distDir, ".staging");
 const iconsDir = resolve(rootDir, "public", "icons");
+const pkg = JSON.parse(readFileSync(resolve(rootDir, "package.json"), "utf8"));
+const version = pkg.version || "1.0.0";
 
 const requested = process.argv.slice(2).filter(Boolean);
 const targets = requested.length > 0 ? requested : ["chrome", "firefox"];
@@ -36,7 +38,7 @@ function createManifest(target) {
     return {
       manifest_version: 3,
       name: "LocalCopy",
-      version: "1.0.0",
+      version,
       description: "Save live websites into clean, editable, self-contained local folders for offline viewing on localhost.",
       icons,
       permissions: [

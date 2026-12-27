@@ -1,4 +1,6 @@
 import type { AssetCategory, CapturedResource } from "../shared/types";
+import { parseRequestKey } from "./request-key";
+import { isSkippableEmbeddedAssetHost } from "./tracker-filter";
 
 export interface MappedResource {
   resource: CapturedResource;
@@ -9,9 +11,11 @@ export interface MappedResource {
 export interface UrlMapLookup {
   exactMap: Record<string, string>;
   pathMap: Record<string, string>;
+  requestMap?: Record<string, string>;
 }
 
 export interface UrlMapResult extends UrlMapLookup {
+  requestMap: Record<string, string>;
   entries: MappedResource[];
 }
 
@@ -257,9 +261,68 @@ function splitNameAndExt(filename: string, fallbackExt: string): { stem: string;
   };
 }
 
+export async function routeUrlToLocalPath(
+  routeUrl: string,
+  entryNormalizedUrl: string,
+  usedPaths: Set<string>
+): Promise<string> {
+  const normalized = normalizeUrl(routeUrl);
+  if (!normalized || normalized === entryNormalizedUrl) {
+    usedPaths.add("index.html");
+    return "index.html";
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    usedPaths.add("index.html");
+    return "index.html";
+  }
+
+  const rawSegments = parsed.pathname.split("/").filter(Boolean);
+  const pathHash = await shortHashHex(normalized);
+  const hasQuery = parsed.search.length > 1;
+
+  let candidate: string;
+  if (rawSegments.length === 0) {
+    candidate = hasQuery ? `pages/home_${pathHash}.html` : "pages/home.html";
+  } else {
+    const safeSegments = rawSegments.map(sanitizePathSegment);
+    const last = safeSegments.pop()!;
+    const dot = last.lastIndexOf(".");
+    const hasHtmlExt =
+      dot > 0 && /^(?:html?|xhtml)$/i.test(last.slice(dot + 1));
+    const stem = hasHtmlExt ? sanitizePathSegment(last.slice(0, dot)) : last;
+    const querySuffix = hasQuery ? `_${pathHash}` : "";
+    const subDir = safeSegments.length > 0 ? `${safeSegments.join("/")}/` : "";
+    candidate = `pages/${subDir}${stem}${querySuffix}.html`;
+  }
+
+  if (candidate.length > MAX_PATH_LENGTH) {
+    const slug = sanitizePathSegment(rawSegments[rawSegments.length - 1] ?? "page").slice(0, 32);
+    candidate = `pages/${slug}_${pathHash}.html`;
+  }
+
+  if (usedPaths.has(candidate.toLowerCase())) {
+    const base = candidate.slice(0, -5);
+    candidate = `${base}_${pathHash}.html`;
+    let counter = 2;
+    while (usedPaths.has(candidate.toLowerCase())) {
+      candidate = `${base}_${pathHash}_${counter}.html`;
+      counter += 1;
+    }
+  }
+
+  usedPaths.add(candidate.toLowerCase());
+  return candidate;
+}
+
 export async function buildUrlMap(resources: CapturedResource[], pageUrl: string): Promise<UrlMapResult> {
   const exactMap: Record<string, string> = {};
+  const requestMap: Record<string, string> = {};
   const pathCandidates = new Map<string, Set<string>>();
+  const requestPathCandidates = new Map<string, Set<string>>();
   const usedPaths = new Set<string>();
   const entries: MappedResource[] = [];
 
@@ -271,7 +334,15 @@ export async function buildUrlMap(resources: CapturedResource[], pageUrl: string
     }
   })();
 
-  const sorted = [...resources].sort((a, b) => a.url.localeCompare(b.url));
+  // Sort GET/HEAD before non-GET so GET responses always own exactMap[normalized] fallback.
+  const sorted = [...resources].sort((a, b) => {
+    const aGet = !a.method || a.method.toUpperCase() === "GET" || a.method.toUpperCase() === "HEAD";
+    const bGet = !b.method || b.method.toUpperCase() === "GET" || b.method.toUpperCase() === "HEAD";
+    if (aGet !== bGet) return aGet ? -1 : 1;
+    const urlCmp = a.url.localeCompare(b.url);
+    if (urlCmp !== 0) return urlCmp;
+    return (a.normalizedUrl || "").localeCompare(b.normalizedUrl || "");
+  });
 
   for (const resource of sorted) {
     const normalized = normalizeUrl(resource.url, pageUrl);
@@ -284,11 +355,19 @@ export async function buildUrlMap(resources: CapturedResource[], pageUrl: string
       continue;
     }
 
+    const method = (resource.method || "GET").toUpperCase();
+    const isNonGet = method !== "GET" && method !== "HEAD";
+    const parsedKey = parseRequestKey(resource.normalizedUrl || "");
+    const bodyHash = resource.requestBodyHash || parsedKey.bodyHash || "";
+
     const category = resource.category || classifyAsset(normalized, resource.mimeType, resource.resourceType);
     const folder = categoryFolder(category);
     const hasQuery = parsed.search.length > 1;
     const extFromMime = defaultExtForMime(resource.mimeType);
-    const pathHash = await shortHashHex(normalized);
+    const hashSource = isNonGet
+      ? `${method} ${normalized}${bodyHash ? `#body=${bodyHash}` : ""}`
+      : normalized;
+    const pathHash = await shortHashHex(hashSource);
 
     let candidatePath: string;
     const tileCoords = category === "tile" ? matchTileCoordinates(normalized) : null;
@@ -309,11 +388,11 @@ export async function buildUrlMap(resources: CapturedResource[], pageUrl: string
         dirSegments.shift();
       }
       const { stem, ext } = splitNameAndExt(rawFilename, extFromMime);
-      const querySuffix = hasQuery ? `_${pathHash}` : "";
+      const keySuffix = hasQuery || isNonGet ? `_${pathHash}` : "";
       const extPart = ext ? `.${ext}` : "";
       const hostPrefix = parsed.origin !== pageOrigin ? `${sanitizePathSegment(parsed.hostname)}/` : "";
       const subDir = dirSegments.length > 0 ? `${dirSegments.join("/")}/` : "";
-      candidatePath = `${folder}/${hostPrefix}${subDir}${stem}${querySuffix}${extPart}`;
+      candidatePath = `${folder}/${hostPrefix}${subDir}${stem}${keySuffix}${extPart}`;
     }
 
     // Cap total relative path length at 140 chars while preserving folder & extension.
@@ -346,19 +425,40 @@ export async function buildUrlMap(resources: CapturedResource[], pageUrl: string
     }
 
     usedPaths.add(candidatePath.toLowerCase());
-    exactMap[normalized] = candidatePath;
-    if (resource.normalizedUrl && resource.normalizedUrl !== normalized) {
-      exactMap[resource.normalizedUrl] = candidatePath;
-    }
 
-    const pathWithSearch = `${parsed.pathname}${parsed.search}`;
-    addCandidate(pathCandidates, pathWithSearch, candidatePath);
-    if (hasQuery) {
-      addCandidate(pathCandidates, parsed.pathname, candidatePath);
+    if (isNonGet) {
+      const pathWithSearch = `${parsed.pathname}${parsed.search}`;
+      const bodySuffix = bodyHash ? `#body=${bodyHash}` : "";
+      const fullReqKey = `${method} ${normalized}${bodySuffix}`;
+      const relReqKey = `${method} ${pathWithSearch}${bodySuffix}`;
+      requestMap[fullReqKey] = candidatePath;
+      addCandidate(requestPathCandidates, relReqKey, candidatePath);
+      if (!requestMap[`${method} ${normalized}`]) {
+        requestMap[`${method} ${normalized}`] = candidatePath;
+      }
+      addCandidate(requestPathCandidates, `${method} ${pathWithSearch}`, candidatePath);
+
+      if (!exactMap[normalized]) {
+        exactMap[normalized] = candidatePath;
+      }
+      if (resource.normalizedUrl && resource.normalizedUrl !== normalized) {
+        exactMap[resource.normalizedUrl] = candidatePath;
+      }
+    } else {
+      exactMap[normalized] = candidatePath;
+      if (resource.normalizedUrl && resource.normalizedUrl !== normalized) {
+        exactMap[resource.normalizedUrl] = candidatePath;
+      }
+
+      const pathWithSearch = `${parsed.pathname}${parsed.search}`;
+      addCandidate(pathCandidates, pathWithSearch, candidatePath);
+      if (hasQuery) {
+        addCandidate(pathCandidates, parsed.pathname, candidatePath);
+      }
     }
 
     entries.push({
-      resource: { ...resource, category },
+      resource: { ...resource, category, method, requestBodyHash: bodyHash || resource.requestBodyHash },
       normalizedUrl: normalized,
       localPath: candidatePath
     });
@@ -373,7 +473,13 @@ export async function buildUrlMap(resources: CapturedResource[], pageUrl: string
     }
   }
 
-  return { exactMap, pathMap, entries };
+  for (const [key, values] of requestPathCandidates.entries()) {
+    if (values.size === 1 || key.includes("#body=")) {
+      requestMap[key] = values.values().next().value as string;
+    }
+  }
+
+  return { exactMap, pathMap, requestMap, entries };
 }
 
 function addCandidate(map: Map<string, Set<string>>, key: string, value: string): void {
@@ -418,8 +524,6 @@ export function computeRelativePath(fromFile: string, toFile: string): string {
   return combined.startsWith(".") ? combined : `./${combined}`;
 }
 
-const JSON_SKIP_HOST_RE =
-  /(?:^|\.)(?:googletagmanager\.com|google-analytics\.com|doubleclick\.net|clarity\.ms|scorecardresearch\.com|chartbeat\.com|facebook\.com|x\.com|twitter\.com|reddit\.com|bsky\.app|vk\.com|cookielaw\.org|onetrust\.com|ziffstatic\.com|zdbb\.net|btloader\.com|hcaptcha\.com|recaptcha\.net)$/i;
 const JSON_ASSET_PATH_RE = /\/(?:atlas|sprite|manifest)(?:[./]|$)/i;
 const JSON_EXTRA_ASSET_EXTS = new Set(["pbf", "mvt", "wasm"]);
 const JSON_SPRITE_BASE_PATTERNS = [
@@ -427,7 +531,12 @@ const JSON_SPRITE_BASE_PATTERNS = [
   /^(https?:\/\/[^?#]*\/(?:sprites?|atlases?)\/[^?#]*?)(?:@[23]x)?\.(?:png|json)(?:[?#].*)?$/i
 ];
 
-export function extractJsonAssetUrls(jsonText: string, baseUrl: string, maxUrls = 300): string[] {
+export function extractJsonAssetUrls(
+  jsonText: string,
+  baseUrl: string,
+  maxUrls = 300,
+  sessionOrigin?: string
+): string[] {
   if (!jsonText || jsonText.length > 2_000_000 || maxUrls <= 0) return [];
 
   const unescaped = jsonText.replace(/\\\//g, "/");
@@ -449,7 +558,7 @@ export function extractJsonAssetUrls(jsonText: string, baseUrl: string, maxUrls 
       continue;
     }
 
-    if (JSON_SKIP_HOST_RE.test(parsed.hostname.toLowerCase())) continue;
+    if (isSkippableEmbeddedAssetHost(normalized, sessionOrigin)) continue;
 
     const ext = getExtensionFromPath(parsed.pathname);
     const isAssetExt =

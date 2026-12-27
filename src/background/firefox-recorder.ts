@@ -1,8 +1,11 @@
+import { buildRequestKey, hashRequestBodySync } from "../core/request-key";
+import { isTrackerUrl } from "../core/tracker-filter";
 import { classifyAsset, normalizeUrl } from "../core/url-mapper";
 import { ext } from "../shared/browser-api";
 import {
   createIdleWaiter,
   normalizeHeaders,
+  serializeFirefoxRequestBody,
   shouldCaptureMethodAndMime,
   shouldCaptureStatus,
   shouldCaptureUrl,
@@ -14,6 +17,7 @@ import {
 interface RequestMeta {
   url: string;
   method: string;
+  postData?: string;
   resourceType: string;
   status: number;
   mimeType: string;
@@ -106,7 +110,7 @@ export class FirefoxRecorder implements NetworkRecorder {
     // Listen across tabs and filter inside handlers so Firefox blob-worker requests (tabId: -1) are captured too.
     const filter = { urls: ["<all_urls>"] };
     // Attach filterResponseData in onBeforeRequest so Firefox's script byte cache does not bypass JS capture.
-    ext.webRequest.onBeforeRequest.addListener(state.onBeforeRequest, filter, ["blocking"]);
+    ext.webRequest.onBeforeRequest.addListener(state.onBeforeRequest, filter, ["blocking", "requestBody"]);
     ext.webRequest.onHeadersReceived.addListener(state.onHeadersReceived, filter, ["responseHeaders"]);
     ext.webRequest.onErrorOccurred.addListener(state.onErrorOccurred, filter);
 
@@ -160,9 +164,18 @@ export class FirefoxRecorder implements NetworkRecorder {
     if (!this.matchesTab(state, details)) return;
     const url: string = details?.url ?? "";
     if (!shouldCaptureUrl(url)) return;
+    if (state.callbacks.filterTrackers !== false && isTrackerUrl(url, state.callbacks.sessionOrigin)) {
+      state.callbacks.onFiltered?.(url);
+      return;
+    }
 
     const method = (details.method ?? "GET").toUpperCase();
     if (method === "OPTIONS") return;
+
+    const postData =
+      method !== "GET" && method !== "HEAD"
+        ? serializeFirefoxRequestBody(details.requestBody)
+        : undefined;
 
     const requestId: string = details.requestId;
     const isMainFrame = details.type === "main_frame" && details.frameId === 0;
@@ -170,6 +183,7 @@ export class FirefoxRecorder implements NetworkRecorder {
     state.requests.set(requestId, {
       url,
       method,
+      postData,
       resourceType: mapFirefoxResourceType(details.type ?? ""),
       status: 0,
       mimeType: "",
@@ -236,6 +250,10 @@ export class FirefoxRecorder implements NetworkRecorder {
     chunks: Uint8Array[]
   ): Promise<void> {
     if (!shouldCaptureUrl(meta.url)) return;
+    if (state.callbacks.filterTrackers !== false && isTrackerUrl(meta.url, state.callbacks.sessionOrigin)) {
+      state.callbacks.onFiltered?.(meta.url);
+      return;
+    }
     if (meta.status >= 300 && meta.status < 400 && meta.status !== 304) return;
     if (meta.status > 0 && !shouldCaptureStatus(meta.status)) return;
 
@@ -248,9 +266,15 @@ export class FirefoxRecorder implements NetworkRecorder {
     const normalized = normalizeUrl(meta.url);
     if (!normalized) return;
 
+    const bodyHash =
+      meta.method !== "GET" && meta.method !== "HEAD" && meta.postData
+        ? hashRequestBodySync(meta.postData)
+        : "";
+    const normalizedKey = buildRequestKey(meta.method, normalized, bodyHash);
+
     const category = classifyAsset(meta.url, mimeType, meta.resourceType);
 
-    if (meta.isMainFrame && !state.documentCaptured && mimeType.includes("html")) {
+    if (meta.isMainFrame && mimeType.includes("html")) {
       state.documentCaptured = true;
       const htmlText = new TextDecoder("utf-8", { fatal: false }).decode(body);
       state.callbacks.onDocumentHtml(htmlText, meta.url);
@@ -259,7 +283,7 @@ export class FirefoxRecorder implements NetworkRecorder {
     await state.callbacks.onResource({
       sessionId: state.sessionId,
       url: meta.url,
-      normalizedUrl: normalized,
+      normalizedUrl: normalizedKey,
       method: meta.method,
       status: meta.status || 200,
       mimeType,
@@ -268,7 +292,8 @@ export class FirefoxRecorder implements NetworkRecorder {
       body,
       headers: meta.headers,
       timestamp: Date.now(),
-      size: body.byteLength
+      size: body.byteLength,
+      requestBodyHash: bodyHash || undefined
     });
   }
 }

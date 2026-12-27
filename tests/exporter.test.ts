@@ -1,6 +1,7 @@
 import { unzipSync, zipSync } from "fflate";
 import { describe, expect, it, vi } from "vitest";
 import { assembleExportFiles, buildZipArchive } from "../src/core/exporter";
+import { buildRequestKey, hashRequestBodySync } from "../src/core/request-key";
 import { DEFAULT_EXPORT_OPTIONS, type CaptureSession, type CapturedResource, type DomSnapshot } from "../src/shared/types";
 
 describe("exporter", () => {
@@ -144,6 +145,137 @@ describe("exporter", () => {
       expect(unzipped["saved-site/assets/data/empty.txt"].byteLength).toBe(0);
     } finally {
       vi.stubGlobal("Worker", originalWorker);
+    }
+  });
+
+  it("exports multi-page routes with cross-links, requestMap for POST payloads, and iframeSnapshots", async () => {
+    // Work around Happy-DOM 15 crashing in DOMParser when parsing <iframe> without srcdoc on a detached doc.
+    const origParse = DOMParser.prototype.parseFromString;
+    const parseSpy = vi
+      .spyOn(DOMParser.prototype, "parseFromString")
+      .mockImplementation(function (this: DOMParser, str: string, type: DOMParserSupportedType) {
+        const masked = str.replace(
+          /<iframe\b((?![^>]*\bsrcdoc=)[^>]*)>/gi,
+          '<iframe srcdoc=""$1>'
+        );
+        return origParse.call(this, masked, type);
+      });
+
+    try {
+      const h1 = hashRequestBodySync('{"query":"{ a }"}');
+    const h2 = hashRequestBodySync('{"query":"{ b }"}');
+    const gqlUrl = "https://site.example.com/graphql";
+
+    const session: CaptureSession = {
+      sessionId: "s-multi",
+      tabId: 1,
+      url: "https://site.example.com/",
+      origin: "https://site.example.com",
+      title: "Multi Site",
+      startedAt: Date.UTC(2026, 11, 27),
+      status: "idle",
+      engine: "cdp",
+      originalDocumentHtml:
+        '<!DOCTYPE html><html><head></head><body><a id="to-about" href="/about">About</a><iframe src="/embed/card.html"></iframe></body></html>',
+      pages: [
+        {
+          url: "https://site.example.com/",
+          normalizedUrl: "https://site.example.com/",
+          title: "Home",
+          originalHtml:
+            '<!DOCTYPE html><html><head></head><body><a id="to-about" href="/about">About</a><iframe src="/embed/card.html"></iframe></body></html>',
+          capturedAt: 1,
+          isEntry: true
+        },
+        {
+          url: "https://site.example.com/about",
+          normalizedUrl: "https://site.example.com/about",
+          title: "About",
+          originalHtml:
+            '<!DOCTYPE html><html><head></head><body><a id="to-home" href="/">Home</a></body></html>',
+          capturedAt: 2
+        }
+      ]
+    };
+
+    const resources: CapturedResource[] = [
+      {
+        sessionId: "s-multi",
+        url: gqlUrl,
+        normalizedUrl: buildRequestKey("POST", gqlUrl, h1),
+        method: "POST",
+        requestBodyHash: h1,
+        status: 200,
+        mimeType: "application/json",
+        resourceType: "XHR",
+        category: "data",
+        body: new TextEncoder().encode('{"data":{"a":1}}'),
+        headers: {},
+        timestamp: 0,
+        size: 16
+      },
+      {
+        sessionId: "s-multi",
+        url: gqlUrl,
+        normalizedUrl: buildRequestKey("POST", gqlUrl, h2),
+        method: "POST",
+        requestBodyHash: h2,
+        status: 200,
+        mimeType: "application/json",
+        resourceType: "XHR",
+        category: "data",
+        body: new TextEncoder().encode('{"data":{"b":2}}'),
+        headers: {},
+        timestamp: 0,
+        size: 16
+      }
+    ];
+
+    const domSnapshot: DomSnapshot = {
+      url: "https://site.example.com/",
+      title: "Home",
+      renderedHtml: session.originalDocumentHtml!,
+      adoptedStyles: [],
+      localStorage: {},
+      sessionStorage: {},
+      discoveredUrls: [],
+      iframeSnapshots: [
+        {
+          url: "https://site.example.com/embed/card.html",
+          renderedHtml: "<!DOCTYPE html><html><body><p>Embedded Card</p></body></html>",
+          adoptedStyles: []
+        }
+      ]
+    };
+
+    const assembled = await assembleExportFiles({
+      session,
+      resources,
+      domSnapshot,
+      options: { ...DEFAULT_EXPORT_OPTIONS }
+    });
+
+    expect(assembled.files.has("index.html")).toBe(true);
+    expect(assembled.files.has("pages/about.html")).toBe(true);
+    expect(assembled.files.has("assets/pages/embed/card.html")).toBe(true);
+
+    const indexHtml = Buffer.from(assembled.files.get("index.html")!).toString("utf8");
+    expect(indexHtml).toContain('href="./pages/about.html"');
+    expect(indexHtml).toContain('src="./assets/pages/embed/card.html"');
+
+    const aboutHtml = Buffer.from(assembled.files.get("pages/about.html")!).toString("utf8");
+    expect(aboutHtml).toContain('href="../index.html"');
+    expect(aboutHtml).toContain('window.__LOCALCOPY_ROOT_PREFIX__="../"');
+
+      const mapJson = JSON.parse(Buffer.from(assembled.files.get("capture-map.json")!).toString("utf8"));
+      expect(mapJson.pageMap["/about"]).toBe("pages/about.html");
+      expect(mapJson.requestMap[`POST ${gqlUrl}#body=${h1}`]).toBeTruthy();
+      expect(mapJson.requestMap[`POST ${gqlUrl}#body=${h2}`]).toBeTruthy();
+      expect(mapJson.requestMap[`POST ${gqlUrl}#body=${h1}`]).not.toBe(
+        mapJson.requestMap[`POST ${gqlUrl}#body=${h2}`]
+      );
+    } finally {
+      parseSpy.mockRestore();
     }
   });
 });

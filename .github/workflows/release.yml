@@ -1,0 +1,60 @@
+name: Release LocalCopy
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build and package release archives
+        run: npm run package
+
+      - name: Sign Firefox XPI with Mozilla AMO (unlisted)
+        id: amo_sign
+        if: ${{ secrets.AMO_JWT_ISSUER != '' && secrets.AMO_JWT_SECRET != '' }}
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          node scripts/package-release.mjs --skip-build --sign
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/releases/*.zip
+            dist/releases/*.xpi
+            dist/releases/SHA256SUMS.txt
+          body: |
+            Prebuilt LocalCopy extension archives for Chromium (Chrome/Edge/Brave) and Firefox 115+.
+
+            - **Chromium**: Download `localcopy-chrome-*.zip`, extract it, and load the folder in `chrome://extensions` with **Developer mode** enabled.
+            - **Firefox**: ${{ steps.amo_sign.outputs.signed == 'true' && 'Install the AMO-signed `localcopy-firefox-signed-*.xpi` directly in Firefox (`about:addons` → gear icon → **Install Add-on From File...**).' || 'This build includes an unsigned `localcopy-firefox-*.xpi`. Load it temporarily via `about:debugging#/runtime/this-firefox` (or add `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` repo secrets to enable automatic AMO signing).' }}

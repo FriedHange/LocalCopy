@@ -4,6 +4,7 @@ import {
   generateLocalBridgeJs,
   type LocalCopyBridgeConfig
 } from "../src/core/bridge-generator";
+import { hashRequestBodySync } from "../src/core/request-key";
 
 function makeConfig(overrides: Partial<LocalCopyBridgeConfig> = {}): LocalCopyBridgeConfig {
   return {
@@ -38,6 +39,9 @@ function runBridge(config: LocalCopyBridgeConfig) {
   new Function(bridgeCode)();
   return (window as any).__LOCALCOPY_BRIDGE__ as {
     resolveLocalUrl: (u: string) => string | null;
+    resolveRequestUrl: (u: string, method: string, bodyText: string) => string | null;
+    resolvePageUrl: (u: string) => string | null;
+    hashBodySync: (raw: string) => string;
     isOutboundNavigation: (u: string) => boolean;
     neutralizeElement: (el: Element) => boolean;
     buildWorkerBootstrap: (absTarget: string, isModule: boolean) => string;
@@ -52,12 +56,15 @@ const savedAnchorClick = HTMLAnchorElement.prototype.click;
 const savedFormSubmit = HTMLFormElement.prototype.submit;
 const savedRequestSubmit = HTMLFormElement.prototype.requestSubmit;
 const savedXhrOpen = XMLHttpRequest.prototype.open;
+const savedXhrSend = XMLHttpRequest.prototype.send;
+const savedXhrSetHeader = XMLHttpRequest.prototype.setRequestHeader;
 const savedSetAttr = Element.prototype.setAttribute;
 const savedRevokeObjectURL = URL.revokeObjectURL;
 const savedCssSetProperty = CSSStyleDeclaration.prototype.setProperty;
 
 afterEach(() => {
   (window as any).__LOCALCOPY_TEARDOWN__?.();
+  delete (window as any).__LOCALCOPY_ROOT_PREFIX__;
   window.fetch = savedFetch;
   window.open = savedOpen;
   window.Worker = savedWorker;
@@ -65,6 +72,8 @@ afterEach(() => {
   HTMLFormElement.prototype.submit = savedFormSubmit;
   if (savedRequestSubmit) HTMLFormElement.prototype.requestSubmit = savedRequestSubmit;
   XMLHttpRequest.prototype.open = savedXhrOpen;
+  XMLHttpRequest.prototype.send = savedXhrSend;
+  XMLHttpRequest.prototype.setRequestHeader = savedXhrSetHeader;
   Element.prototype.setAttribute = savedSetAttr;
   URL.revokeObjectURL = savedRevokeObjectURL;
   CSSStyleDeclaration.prototype.setProperty = savedCssSetProperty;
@@ -354,5 +363,94 @@ describe("local-bridge.js", () => {
 
     (window as any).__LOCALCOPY_TEARDOWN__?.();
     expect(CSSStyleDeclaration.prototype.setProperty).toBe(savedCssSetProperty);
+  });
+
+  it("matches hashRequestBodySync parity and routes POST /graphql fetch & XHR bodies to distinct GET local files", async () => {
+    const q1 = '{"variables":{"id":1},"query":"{ item(id: $id) { name } }"}';
+    const q1Reordered = '{ "query": "{ item(id: $id) { name } }", "variables": { "id": 1 } }';
+    const q2 = '{"query":"{ items { id } }"}';
+
+    const h1 = hashRequestBodySync(q1);
+    const h2 = hashRequestBodySync(q2);
+
+    const mockFetch = vi.fn().mockResolvedValue(new Response("{}", { status: 200 }));
+    window.fetch = mockFetch;
+
+    const bridge = runBridge(
+      makeConfig({
+        requestMap: {
+          [`POST https://map.example.com/graphql#body=${h1}`]: "assets/data/graphql_1.json",
+          [`POST /graphql#body=${h1}`]: "assets/data/graphql_1.json",
+          [`POST https://map.example.com/graphql#body=${h2}`]: "assets/data/graphql_2.json",
+          [`POST /graphql#body=${h2}`]: "assets/data/graphql_2.json"
+        }
+      })
+    );
+
+    // Exact hash parity between TS core module and inline bridge JS.
+    expect(bridge.hashBodySync(q1)).toBe(h1);
+    expect(bridge.hashBodySync(q1Reordered)).toBe(h1);
+    expect(bridge.hashBodySync(q2)).toBe(h2);
+
+    await window.fetch("/graphql", { method: "POST", body: q1Reordered });
+    expect(mockFetch).toHaveBeenLastCalledWith(
+      "./assets/data/graphql_1.json",
+      expect.objectContaining({ method: "GET" })
+    );
+
+    await window.fetch("/graphql", { method: "POST", body: q2 });
+    expect(mockFetch).toHaveBeenLastCalledWith(
+      "./assets/data/graphql_2.json",
+      expect.objectContaining({ method: "GET" })
+    );
+
+    // Verify XMLHttpRequest POST body keying and teardown restoration.
+    const xhrOpenSpy = vi.fn();
+    const xhrSendSpy = vi.fn();
+    const xhrHeaderSpy = vi.fn();
+    (window as any).__LOCALCOPY_TEARDOWN__?.();
+    XMLHttpRequest.prototype.open = xhrOpenSpy;
+    XMLHttpRequest.prototype.send = xhrSendSpy;
+    XMLHttpRequest.prototype.setRequestHeader = xhrHeaderSpy;
+
+    runBridge(
+      makeConfig({
+        requestMap: {
+          [`POST /graphql#body=${h2}`]: "assets/data/graphql_2.json"
+        }
+      })
+    );
+
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/graphql");
+    xhr.setRequestHeader("Content-Type", "application/json");
+    xhr.setRequestHeader("X-Custom", "1");
+    xhr.send(q2);
+
+    expect(xhrOpenSpy).toHaveBeenCalledWith("GET", "./assets/data/graphql_2.json");
+    expect(xhrHeaderSpy).toHaveBeenCalledWith("X-Custom", "1");
+    expect(xhrSendSpy).toHaveBeenCalledWith(null);
+
+    (window as any).__LOCALCOPY_TEARDOWN__?.();
+    expect(XMLHttpRequest.prototype.open).toBe(xhrOpenSpy);
+    expect(XMLHttpRequest.prototype.send).toBe(xhrSendSpy);
+    expect(XMLHttpRequest.prototype.setRequestHeader).toBe(xhrHeaderSpy);
+  });
+
+  it("supports __LOCALCOPY_ROOT_PREFIX__ for nested pages and treats pageMap entries as internal", () => {
+    (window as any).__LOCALCOPY_ROOT_PREFIX__ = "../../";
+    const bridge = runBridge(
+      makeConfig({
+        pageMap: {
+          "https://map.example.com/about": "pages/about.html",
+          "/about": "pages/about.html"
+        }
+      })
+    );
+
+    expect(bridge.resolveLocalUrl("/tiles/3/4/5.png")).toBe("../../assets/tiles/3/4_5.png");
+    expect(bridge.resolvePageUrl("/about#team")).toBe("../../pages/about.html#team");
+    expect(bridge.isOutboundNavigation("/about")).toBe(false);
+    expect(bridge.isOutboundNavigation("https://other.example.net/out")).toBe(true);
   });
 });

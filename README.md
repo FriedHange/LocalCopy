@@ -33,15 +33,20 @@
 
 - **Dual-browser MV3 support**: Runs on Chrome, Edge, and Brave using the Chrome DevTools Protocol (`chrome.debugger`) and Side Panel API, and on Firefox 115+ using `webRequest.filterResponseData` and the Sidebar API.
 - **Quick Snapshot and Interactive Record**: Take a single-click snapshot of a page or record continuously while clicking, scrolling, panning, and zooming so dynamically loaded assets are saved.
+- **Multi-page / multi-route capture**: Records multiple visited same-origin pages and SPA route changes in one session, writes extra routes under `pages/`, and rewrites internal cross-links in both directions.
+- **Ad and tracker filtering during capture**: Skips known ad, consent/CMP, analytics, session-replay, and captcha hosts at record and backfill time to keep exports smaller and prevent noisy console errors. Same-origin requests are never filtered.
+- **POST / GraphQL request-body keying**: Indexes non-GET responses by `method + url + bodyHash` (canonical sorted JSON + deterministic FNV-1a hash) so distinct GraphQL or RPC queries to the same endpoint never collide offline.
+- **Shadow DOM and same-origin `<iframe>` traversal**: Discovers styles and lazy assets inside open Web Component shadow roots and same-origin iframes, serializing open shadow roots with Declarative Shadow DOM (`<template shadowrootmode="open">`) and preserving iframe content via snapshots or `srcdoc`.
+- **Pre-export element picker / cleaner**: Click **Clean Page** to hover, expand to parent (`↑`), and click away cookie banners, overlays, or ads before saving—with **Undo** (`Ctrl/Cmd+Z`), **Restore All**, and a fallback hide rule so JS-recreated banners stay gone.
 - **4-phase Auto-Load for lazy content**:
   1. Activates lazy-loading DOM attributes (`data-src`, `data-original`, `data-lazy-src`, `data-lazy`, `data-srcset`, `data-bg*`, `loading="eager"`).
   2. Scrolls the window and up to 3 vertical plus 3 horizontal inner scroll containers to trigger infinite feeds and carousels.
   3. Probes large interactive `<canvas>` or tiled viewports and sweeps zoom-out and pan grids only when the viewport responds with new network or DOM activity.
   4. Completes missing parent zoom levels and bounded interior holes for quadtree tile pyramids (`{z}/{x}/{y}`, `{z}/{y}/{x}`, or `?z=&x=&y=`).
 - **Multi-pass asset recovery**: Performs CORS-free background backfills for missing assets, crawls CSS `@import`/`url(...)` references for fonts and sprites, extracts embedded media and sprite URLs from captured JSON payloads, and captures Web Worker scripts (including Firefox blob-worker subrequests).
-- **Offline runtime bridge (`local-bridge.js`)**: Intercepts `fetch`, `XMLHttpRequest`, dynamic DOM URL setters, runtime CSS `url(...)` values, and classic or ES module `Web Worker` instances. Buffers early `postMessage` events during async module worker startup and defers `blob:` URL revocation so workers initialize reliably offline.
+- **Offline runtime bridge (`local-bridge.js`)**: Intercepts `fetch`, `XMLHttpRequest`, dynamic DOM URL setters, runtime CSS `url(...)` values, and classic or ES module `Web Worker` instances. Rewrites mapped POST/GraphQL requests to `GET` against local JSON files, routes multi-page links cleanly, buffers early `postMessage` events during async module worker startup, and defers `blob:` URL revocation.
 - **Outbound link blocker**: Removes click actions on elements that navigate outside the saved local site so offline browsing stays local. Enabled by default and toggleable in the extension settings or in `capture-map.js`.
-- **Editable exports with built-in server**: Export directly to a local folder (Chromium) or download a worker-free streaming ZIP archive (Chromium and Firefox). Every export includes `serve.py`, `start-local.bat`, and `start-local.sh`.
+- **Prebuilt releases & editable exports**: Download ready-to-load release archives from [GitHub Releases](https://github.com/FriedHange/LocalCopy/releases/latest) (no Node.js needed), or export saved sites directly to a folder (Chromium) / worker-free streaming ZIP archive (Chromium and Firefox). Every export includes `serve.py`, `start-local.bat`, and `start-local.sh`.
 
 ## Prerequisites
 
@@ -49,7 +54,19 @@
 - **Chrome / Edge / Brave** or **Firefox 115+**
 - **Python 3** (recommended) or **Node.js (`npx`)** to run the exported local HTTP server
 
-## Build From Source
+## Installation
+
+### Option 1: Prebuilt Releases (Recommended — No Node.js Required)
+
+Download the latest release assets from [GitHub Releases](https://github.com/FriedHange/LocalCopy/releases/latest):
+
+- **Chrome / Edge / Brave**: Download `localcopy-chrome-v*.zip`, extract it, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
+- **Firefox (115+)**:
+  - If the release includes `localcopy-firefox-signed-v*.xpi` (AMO-signed), open `about:addons`, click the gear icon -> **Install Add-on From File...**, and select the `.xpi` file for permanent installation.
+  - Otherwise, load `localcopy-firefox-v*.xpi` temporarily via `about:debugging#/runtime/this-firefox` -> **Load Temporary Add-on...**.
+- Verify checksums against `SHA256SUMS.txt` if desired.
+
+### Option 2: Build From Source
 
 Clone the repository, install dependencies, and build both browser targets:
 
@@ -60,28 +77,16 @@ npm install
 npm run build
 ```
 
-This creates two ready-to-load unpacked extension folders:
+This creates two ready-to-load unpacked extension folders (`dist/chrome/` and `dist/firefox/`). To build a single target, run `npm run build:chrome` or `npm run build:firefox`.
 
-- `dist/chrome/` — Chromium MV3 build (Chrome, Edge, Brave)
-- `dist/firefox/` — Firefox MV3 build (Firefox 115+)
-
-To build a single target:
-
-```bash
-npm run build:chrome
-npm run build:firefox
-```
-
-## Installation
-
-### Chrome, Edge, or Brave (Chromium)
+#### Chrome, Edge, or Brave (Chromium)
 
 1. Open `chrome://extensions` (or `edge://extensions` / `brave://extensions`).
 2. Enable **Developer mode**.
 3. Click **Load unpacked** and select the `dist/chrome` folder.
 4. Pin **LocalCopy** if desired, then click its toolbar icon to open the side panel.
 
-### Firefox (115+)
+#### Firefox (115+)
 
 1. Open `about:debugging#/runtime/this-firefox`.
 2. Click **Load Temporary Add-on...** and select `dist/firefox/manifest.json`.
@@ -89,6 +94,14 @@ npm run build:firefox
 4. Click the LocalCopy toolbar icon to toggle the sidebar.
 
 > Temporary add-ons in Firefox are unloaded when Firefox closes. Reload `dist/firefox/manifest.json` after restarting Firefox or rebuilding the project.
+
+#### Publishing Signed Firefox Releases (Maintainers)
+
+The `.github/workflows/release.yml` workflow triggers on version tags (`v*`). To have it automatically sign the Firefox `.xpi` as an unlisted add-on via Mozilla AMO:
+
+1. Create API credentials at [addons.mozilla.org/developers/addon/api/key](https://addons.mozilla.org/developers/addon/api/key/).
+2. Add `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` as GitHub repository secrets (**Settings** -> **Secrets and variables** -> **Actions**).
+3. Push a version tag (for example `git tag v1.1.0 && git push origin v1.1.0`).
 
 ## Usage
 
@@ -108,7 +121,8 @@ npm run build:firefox
 | --- | --- | --- |
 | **HTML Source** | Original Entry | Use **Original Entry** for SPAs and dynamic apps so scripts boot cleanly on localhost. Use **Rendered DOM** for static pages where you want the current DOM markup verbatim. |
 | **Auto-load lazy content** | On | Scrolls pages, sweeps interactive viewports, completes missing tiles, and backfills lazy-loaded assets. |
-| **Disable outbound links & redirects** | On | Removes click actions on elements that navigate outside the saved local site. |
+| **Filter ads & trackers during capture** | On | Skips known ad, consent, analytics, session-replay, and captcha hosts during capture and backfill (same-origin requests are never filtered). |
+| **Disable outbound links & redirects** | On | Removes click actions on elements that navigate outside the saved local site (internal captured routes remain clickable). |
 | **Include localStorage & sessionStorage** | On | Saves Web Storage entries and hydrates them once on first load of the local copy. |
 | **Block uncaptured external requests** | On | Prevents offline timeouts and outbound traffic for uncaptured assets or trackers. Missing tiles return `404` so map/deep-zoom viewers overzoom parent tiles cleanly instead of showing blank holes. |
 | **Include custom-edits files** | On | Adds blank `custom-edits.css` and `custom-edits.js` hooks to the export for safe customization. |
@@ -136,8 +150,9 @@ The server starts on `http://127.0.0.1:8000/` (automatically advancing up to por
 ```text
 saved-<host>-<YYYYMMDD>/
 ├── index.html          # Rewritten entry document
-├── capture-map.js      # Runtime URL map and toggleable offline flags
-├── capture-map.json    # Machine-readable URL mapping reference
+├── pages/              # Additional captured same-origin routes (multi-page sessions)
+├── capture-map.js      # Runtime URL, POST/GraphQL, and route maps plus offline flags
+├── capture-map.json    # Machine-readable mapping reference
 ├── local-bridge.js     # Offline fetch, XHR, Worker, DOM, CSS, and link bridge
 ├── custom-edits.css    # Optional blank stylesheet for your tweaks
 ├── custom-edits.js     # Optional blank script for your tweaks
@@ -160,6 +175,7 @@ saved-<host>-<YYYYMMDD>/
 npm run typecheck   # TypeScript typecheck (tsc --noEmit)
 npm test            # Run Vitest unit test suite
 npm run build       # Build and validate both dist/chrome and dist/firefox
+npm run package     # Package release .zip, .xpi, and SHA256SUMS.txt into dist/releases/
 ```
 
 ### Project Layout
@@ -173,6 +189,7 @@ src/
 └── sidepanel/      # Extension side panel / sidebar UI
 scripts/
 ├── build.mjs           # Dual-target Vite build and manifest validation
+├── package-release.mjs # Zip/XPI release packager, SHA256 checksums, optional AMO sign
 └── generate-icons.mjs  # PNG extension icon generator (16, 48, 128)
 docs/
 ├── banner.svg          # README hero banner

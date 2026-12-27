@@ -134,6 +134,14 @@
             Pan and zoom through any remaining views you want saved offline before exporting.
           </p>
         </div>
+
+        <div class="notice notice-info" id="tracker-helper" hidden>
+          <svg class="notice-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
+            <path d="m9 12 2 2 4-4" />
+          </svg>
+          <p><strong id="tracker-count-label">0 ad/tracker requests filtered.</strong></p>
+        </div>
       </section>
 
       <section class="panel" aria-labelledby="settings-heading">
@@ -163,6 +171,14 @@
               <span class="switch-desc">Scrolls pages, sweeps interactive viewports, completes missing tiles, and backfills lazy-loaded assets.</span>
             </span>
             <input id="opt-auto-load-lazy" type="checkbox" role="switch" checked />
+          </label>
+
+          <label class="switch-row" for="opt-filter-trackers">
+            <span class="switch-copy">
+              <span class="switch-title">Filter ads &amp; trackers during capture</span>
+              <span class="switch-desc">Skips known ad, consent, analytics, and telemetry hosts to keep exports smaller and cleaner.</span>
+            </span>
+            <input id="opt-filter-trackers" type="checkbox" role="switch" checked />
           </label>
 
           <label class="switch-row" for="opt-disable-external-links">
@@ -202,6 +218,27 @@
       <section class="panel" aria-labelledby="export-heading">
         <div class="section-head">
           <h2 id="export-heading" class="section-title">Export</h2>
+        </div>
+
+        <div class="cleaner-group">
+          <button type="button" class="btn btn-secondary" id="picker-toggle-btn">
+            <svg class="btn-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="6" cy="6" r="3" />
+              <circle cx="6" cy="18" r="3" />
+              <line x1="20" y1="4" x2="8.12" y2="15.88" />
+              <line x1="14.47" y1="14.48" x2="20" y2="20" />
+              <line x1="8.12" y1="8.12" x2="12" y2="12" />
+            </svg>
+            <span id="picker-toggle-label">Clean Page</span>
+          </button>
+
+          <div class="cleaner-row" id="picker-controls" hidden>
+            <span class="cleaner-count" id="picker-count">0 removed</span>
+            <div class="cleaner-actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="picker-undo-btn">Undo</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="picker-restore-btn">Restore All</button>
+            </div>
+          </div>
         </div>
 
         <div class="export-stack">

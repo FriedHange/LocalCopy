@@ -10,6 +10,7 @@ import {
   type CaptureSession,
   type CaptureStats,
   type ExportOptions,
+  type PickerState,
   type PortMessage,
   type PrepareExportPayload,
   type RuntimeRequest,
@@ -28,6 +29,7 @@ let currentStats: CaptureStats = { ...EMPTY_STATS };
 let capabilities: BrowserCapabilities | null = null;
 let busy = false;
 let autoLoading = false;
+let pickerState: PickerState = { active: false, removedCount: 0 };
 
 const el = <T extends HTMLElement>(id: string): T => {
   const node = document.getElementById(id);
@@ -61,16 +63,26 @@ const statFontsMedia = el<HTMLElement>("stat-fonts-media");
 const statSize = el<HTMLElement>("stat-size");
 const tileHelper = el<HTMLElement>("tile-helper");
 const tileCountLabel = el<HTMLElement>("tile-count-label");
+const trackerHelper = el<HTMLElement>("tracker-helper");
+const trackerCountLabel = el<HTMLElement>("tracker-count-label");
 
 const htmlOriginalBtn = el<HTMLButtonElement>("html-original-btn");
 const htmlRenderedBtn = el<HTMLButtonElement>("html-rendered-btn");
 const htmlModeHint = el<HTMLElement>("html-mode-hint");
 
 const optAutoLoadLazy = el<HTMLInputElement>("opt-auto-load-lazy");
+const optFilterTrackers = el<HTMLInputElement>("opt-filter-trackers");
 const optDisableExternalLinks = el<HTMLInputElement>("opt-disable-external-links");
 const optIncludeStorage = el<HTMLInputElement>("opt-include-storage");
 const optBlockExternal = el<HTMLInputElement>("opt-block-external");
 const optCustomEdits = el<HTMLInputElement>("opt-custom-edits");
+
+const pickerToggleBtn = el<HTMLButtonElement>("picker-toggle-btn");
+const pickerToggleLabel = el<HTMLElement>("picker-toggle-label");
+const pickerControls = el<HTMLElement>("picker-controls");
+const pickerCountEl = el<HTMLElement>("picker-count");
+const pickerUndoBtn = el<HTMLButtonElement>("picker-undo-btn");
+const pickerRestoreBtn = el<HTMLButtonElement>("picker-restore-btn");
 
 const exportFolderBtn = el<HTMLButtonElement>("export-folder-btn");
 const exportZipBtn = el<HTMLButtonElement>("export-zip-btn");
@@ -151,10 +163,25 @@ function renderOptions(): void {
     : "Best for static, documentation, or auth-gated pages with rendered DOM nodes.";
 
   optAutoLoadLazy.checked = exportOptions.autoLoadLazy;
+  optFilterTrackers.checked = exportOptions.filterTrackers;
   optDisableExternalLinks.checked = exportOptions.disableExternalLinks;
   optIncludeStorage.checked = exportOptions.includeStorage;
   optBlockExternal.checked = exportOptions.blockExternalRequests;
   optCustomEdits.checked = exportOptions.includeCustomEdits;
+}
+
+function renderPickerState(next: PickerState): void {
+  pickerState = {
+    active: Boolean(next.active),
+    removedCount: Math.max(0, Number(next.removedCount) || 0)
+  };
+  pickerToggleLabel.textContent = pickerState.active ? "Stop Cleaning" : "Clean Page";
+  pickerToggleBtn.classList.toggle("btn-danger", pickerState.active);
+  pickerToggleBtn.classList.toggle("btn-secondary", !pickerState.active);
+  pickerControls.hidden = pickerState.removedCount === 0;
+  pickerCountEl.textContent = `${pickerState.removedCount} removed`;
+  pickerUndoBtn.disabled = busy || pickerState.removedCount === 0;
+  pickerRestoreBtn.disabled = busy || pickerState.removedCount === 0;
 }
 
 function renderCapabilities(): void {
@@ -190,7 +217,10 @@ function renderSessionState(state: SessionStatePayload): void {
   recordToggleBtn.classList.toggle("btn-danger", recording);
   recordToggleBtn.classList.toggle("btn-primary", !recording);
 
-  sessionUrlEl.textContent = currentSession ? formatHost(currentSession.url) : "No session";
+  const pageCount = currentSession?.pages?.length ?? 0;
+  sessionUrlEl.textContent = currentSession
+    ? `${formatHost(currentSession.url)}${pageCount > 1 ? ` · ${pageCount} pages` : ""}`
+    : "No session";
   sessionUrlEl.title = currentSession?.url ?? "";
 
   statHtmlCss.textContent = String(currentStats.htmlCssCount);
@@ -203,6 +233,12 @@ function renderSessionState(state: SessionStatePayload): void {
   tileHelper.hidden = currentStats.tileCount === 0;
   if (currentStats.tileCount > 0) {
     tileCountLabel.textContent = `${currentStats.tileCount} tiled images captured.`;
+  }
+
+  const filteredCount = currentSession?.filteredCount ?? 0;
+  trackerHelper.hidden = filteredCount === 0;
+  if (filteredCount > 0) {
+    trackerCountLabel.textContent = `${filteredCount} ad/tracker ${filteredCount === 1 ? "request" : "requests"} filtered.`;
   }
 
   const hasAssets = currentStats.totalCount > 0 || Boolean(currentSession);
@@ -337,6 +373,11 @@ function bindEvents(): void {
     void savePreferences();
   });
 
+  optFilterTrackers.addEventListener("change", () => {
+    exportOptions.filterTrackers = optFilterTrackers.checked;
+    void savePreferences();
+  });
+
   optDisableExternalLinks.addEventListener("change", () => {
     exportOptions.disableExternalLinks = optDisableExternalLinks.checked;
     void savePreferences();
@@ -374,7 +415,8 @@ function bindEvents(): void {
     try {
       const isRecording = currentSession?.status === "recording";
       const res = await sendRuntime<SessionStatePayload>({
-        type: isRecording ? "STOP_RECORDING" : "START_RECORDING"
+        type: isRecording ? "STOP_RECORDING" : "START_RECORDING",
+        ...(isRecording ? {} : { filterTrackers: exportOptions.filterTrackers })
       });
       if (!res.ok) {
         if (res.code === "MISSING_HOST_PERMISSION" && capabilities) {
@@ -443,7 +485,8 @@ function bindEvents(): void {
     try {
       const res = await sendRuntime<SessionStatePayload>({
         type: "QUICK_SNAPSHOT",
-        autoLoadLazy: exportOptions.autoLoadLazy
+        autoLoadLazy: exportOptions.autoLoadLazy,
+        filterTrackers: exportOptions.filterTrackers
       });
       if (!res.ok) {
         if (res.code === "MISSING_HOST_PERMISSION" && capabilities) {
@@ -479,6 +522,42 @@ function bindEvents(): void {
     }
   });
 
+  pickerToggleBtn.addEventListener("click", async () => {
+    if (busy) return;
+    const res = await sendRuntime<PickerState>({
+      type: "TOGGLE_ELEMENT_PICKER",
+      active: !pickerState.active
+    });
+    if (!res.ok) {
+      setFeedback(res.error, true);
+      return;
+    }
+    renderPickerState(res.data);
+    setFeedback(
+      res.data.active
+        ? "Picker active. Click any banner or overlay to remove it (Esc to finish)."
+        : res.data.removedCount > 0
+          ? `Picker closed (${res.data.removedCount} removed).`
+          : "Picker closed."
+    );
+  });
+
+  pickerUndoBtn.addEventListener("click", async () => {
+    const res = await sendRuntime<PickerState>({ type: "UNDO_PICKED_ELEMENT" });
+    if (res.ok) renderPickerState(res.data);
+    else setFeedback(res.error, true);
+  });
+
+  pickerRestoreBtn.addEventListener("click", async () => {
+    const res = await sendRuntime<PickerState>({ type: "RESTORE_PICKED_ELEMENTS" });
+    if (res.ok) {
+      renderPickerState(res.data);
+      setFeedback("Restored all removed elements.");
+    } else {
+      setFeedback(res.error, true);
+    }
+  });
+
   exportFolderBtn.addEventListener("click", () => void runExport("folder"));
   exportZipBtn.addEventListener("click", () => void runExport("zip"));
 }
@@ -490,6 +569,8 @@ function connectKeepAlivePort(): void {
     port.onMessage.addListener((message: PortMessage) => {
       if (message?.type === "STATE_UPDATE" && !busy) {
         renderSessionState(message.payload);
+      } else if (message?.type === "PICKER_UPDATE") {
+        renderPickerState(message.payload);
       } else if (message?.type === "ERROR") {
         setFeedback(message.error, true);
       }
@@ -517,6 +598,11 @@ async function init(): Promise<void> {
   const stateRes = await sendRuntime<SessionStatePayload>({ type: "GET_SESSION_STATE" });
   if (stateRes.ok) {
     renderSessionState(stateRes.data);
+  }
+
+  const pickerRes = await sendRuntime<PickerState>({ type: "GET_PICKER_STATE" });
+  if (pickerRes.ok) {
+    renderPickerState(pickerRes.data);
   }
 
   connectKeepAlivePort();

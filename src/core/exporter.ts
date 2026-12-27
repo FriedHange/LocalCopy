@@ -1,6 +1,13 @@
 import { Zip, ZipDeflate, ZipPassThrough } from "fflate";
 import { ext } from "../shared/browser-api";
-import type { CaptureSession, CapturedResource, DomSnapshot, ExportOptions } from "../shared/types";
+import type {
+  CapturedPage,
+  CapturedResource,
+  CaptureSession,
+  DomSnapshot,
+  ExportOptions,
+  IframeSnapshot
+} from "../shared/types";
 import {
   generateCaptureMapJs,
   generateCaptureMapJson,
@@ -16,7 +23,12 @@ import {
   generateStartBat,
   generateStartSh
 } from "./server-templates";
-import { buildUrlMap, normalizeUrl, sanitizePathSegment } from "./url-mapper";
+import {
+  buildUrlMap,
+  normalizeUrl,
+  routeUrlToLocalPath,
+  sanitizePathSegment
+} from "./url-mapper";
 
 export interface AssembleExportParams {
   session: CaptureSession;
@@ -62,6 +74,39 @@ function isAlreadyCompressed(filePath: string): boolean {
   return ALREADY_COMPRESSED_EXTS.has(filePath.slice(lastDot + 1).toLowerCase());
 }
 
+function registerPageMapKeys(pageMap: Record<string, string>, routeUrl: string, localPath: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(routeUrl);
+  } catch {
+    return;
+  }
+  const noHash = `${parsed.origin}${parsed.pathname}${parsed.search}`;
+  const noQuery = `${parsed.origin}${parsed.pathname}`;
+  const pathWithSearch = `${parsed.pathname}${parsed.search}`;
+  const toggledPath =
+    parsed.pathname.length > 1 && parsed.pathname.endsWith("/")
+      ? parsed.pathname.slice(0, -1)
+      : parsed.pathname !== "/"
+        ? `${parsed.pathname}/`
+        : parsed.pathname;
+
+  pageMap[noHash] = localPath;
+  if (!pageMap[noQuery]) pageMap[noQuery] = localPath;
+  if (!pageMap[`${parsed.origin}${toggledPath}${parsed.search}`]) {
+    pageMap[`${parsed.origin}${toggledPath}${parsed.search}`] = localPath;
+  }
+  if (!pageMap[`${parsed.origin}${toggledPath}`]) {
+    pageMap[`${parsed.origin}${toggledPath}`] = localPath;
+  }
+  if (!pageMap[pathWithSearch]) pageMap[pathWithSearch] = localPath;
+  if (!pageMap[parsed.pathname]) pageMap[parsed.pathname] = localPath;
+  if (!pageMap[`${toggledPath}${parsed.search}`]) {
+    pageMap[`${toggledPath}${parsed.search}`] = localPath;
+  }
+  if (!pageMap[toggledPath]) pageMap[toggledPath] = localPath;
+}
+
 export async function assembleExportFiles(params: AssembleExportParams): Promise<AssembledExport> {
   const { session, resources, domSnapshot, options } = params;
   const encoder = new TextEncoder();
@@ -75,29 +120,126 @@ export async function assembleExportFiles(params: AssembleExportParams): Promise
     parsedPage = new URL("http://localhost/");
   }
 
-  const normalizedPageUrl = normalizeUrl(pageUrl) ?? pageUrl;
+  const normalizedEntryUrl = normalizeUrl(pageUrl) ?? pageUrl;
 
-  // Exclude the main entry HTML from assets/pages since it is emitted as index.html.
-  const assetResources = resources.filter((res) => {
+  // Build ordered list of captured same-origin route pages (entry first).
+  const pageByNorm = new Map<string, CapturedPage>();
+  const ensurePage = (rawUrl: string): CapturedPage | null => {
+    const norm = normalizeUrl(rawUrl, pageUrl);
+    if (!norm) return null;
+    try {
+      if (new URL(norm).origin !== parsedPage.origin) return null;
+    } catch {
+      return null;
+    }
+    let existing = pageByNorm.get(norm);
+    if (!existing) {
+      existing = {
+        url: rawUrl,
+        normalizedUrl: norm,
+        title: session.title || domSnapshot.title || parsedPage.hostname,
+        capturedAt: session.startedAt || Date.now(),
+        isEntry: norm === normalizedEntryUrl
+      };
+      pageByNorm.set(norm, existing);
+    }
+    return existing;
+  };
+
+  const entryPage = ensurePage(pageUrl);
+  if (entryPage) {
+    entryPage.isEntry = true;
+    if (session.originalDocumentHtml?.trim()) {
+      entryPage.originalHtml = session.originalDocumentHtml;
+    }
+  }
+
+  for (const p of session.pages ?? []) {
+    const slot = ensurePage(p.url);
+    if (!slot) continue;
+    slot.title = p.title || slot.title;
+    if (p.originalHtml?.trim()) slot.originalHtml = p.originalHtml;
+    if (p.renderedHtml?.trim()) slot.renderedHtml = p.renderedHtml;
+    if (p.adoptedStyles?.length) slot.adoptedStyles = p.adoptedStyles;
+    if (p.removedSelectors?.length) slot.removedSelectors = p.removedSelectors;
+    slot.capturedAt = p.capturedAt || slot.capturedAt;
+    if (p.isEntry) slot.isEntry = true;
+  }
+
+  const snapPage = ensurePage(domSnapshot.url || pageUrl);
+  if (snapPage) {
+    snapPage.title = domSnapshot.title || snapPage.title;
+    if (domSnapshot.renderedHtml?.trim()) snapPage.renderedHtml = domSnapshot.renderedHtml;
+    if (domSnapshot.adoptedStyles?.length) snapPage.adoptedStyles = domSnapshot.adoptedStyles;
+    if (domSnapshot.removedSelectors?.length) snapPage.removedSelectors = domSnapshot.removedSelectors;
+  }
+
+  // Index same-origin iframe snapshots so embedded frames can be rewritten and saved cleanly.
+  const iframeByNorm = new Map<string, IframeSnapshot>();
+  for (const frame of domSnapshot.iframeSnapshots ?? []) {
+    const norm = normalizeUrl(frame.url, pageUrl);
+    if (norm) iframeByNorm.set(norm, frame);
+  }
+
+  // Assign local paths under index.html / pages/... for all route pages and build pageMap.
+  const orderedPages = Array.from(pageByNorm.values()).sort((a, b) => {
+    if (a.normalizedUrl === normalizedEntryUrl) return -1;
+    if (b.normalizedUrl === normalizedEntryUrl) return 1;
+    return a.capturedAt - b.capturedAt;
+  });
+
+  const usedPagePaths = new Set<string>();
+  const pageEntries: Array<{ page: CapturedPage; localPath: string }> = [];
+  const pageMap: Record<string, string> = {};
+  const routeNormSet = new Set<string>();
+
+  for (const page of orderedPages) {
+    const localPath = await routeUrlToLocalPath(page.url, normalizedEntryUrl, usedPagePaths);
+    pageEntries.push({ page, localPath });
+    registerPageMapKeys(pageMap, page.url, localPath);
+    routeNormSet.add(page.normalizedUrl);
+  }
+
+  // Exclude route-page HTML resources from assets/pages since they are emitted as index.html or pages/*.html.
+  const assetResources: CapturedResource[] = [];
+  const seenIframeRes = new Set<string>();
+  for (const res of resources) {
     const norm = normalizeUrl(res.url, pageUrl);
     const isHtml = (res.mimeType || "").toLowerCase().includes("text/html") || res.category === "html";
-    return !(isHtml && norm === normalizedPageUrl);
-  });
+    if (isHtml && norm && routeNormSet.has(norm)) {
+      const page = pageByNorm.get(norm);
+      if (page && !page.originalHtml?.trim() && res.body.byteLength > 0) {
+        page.originalHtml = decoder.decode(res.body);
+      }
+      continue;
+    }
+    if (isHtml && norm && iframeByNorm.has(norm)) {
+      seenIframeRes.add(norm);
+    }
+    assetResources.push(res);
+  }
+
+  // Synthesize resources for same-origin iframe snapshots missing from network capture.
+  for (const [norm, frame] of iframeByNorm.entries()) {
+    if (seenIframeRes.has(norm) || routeNormSet.has(norm)) continue;
+    const body = encoder.encode(frame.renderedHtml);
+    assetResources.push({
+      sessionId: session.sessionId,
+      url: frame.url,
+      normalizedUrl: norm,
+      method: "GET",
+      status: 200,
+      mimeType: "text/html",
+      resourceType: "Document",
+      category: "html",
+      body,
+      headers: { "content-type": "text/html" },
+      timestamp: Date.now(),
+      size: body.byteLength
+    });
+  }
 
   const urlMap = await buildUrlMap(assetResources, pageUrl);
-
-  const sourceHtml =
-    options.htmlMode === "original" && session.originalDocumentHtml?.trim()
-      ? session.originalDocumentHtml
-      : domSnapshot.renderedHtml;
-
-  const rewrittenHtml = rewriteHtml(sourceHtml, {
-    originalUrl: pageUrl,
-    urlMap,
-    adoptedStyles: options.htmlMode === "rendered" ? domSnapshot.adoptedStyles : domSnapshot.adoptedStyles,
-    disableExternalLinks: options.disableExternalLinks,
-    includeCustomEdits: options.includeCustomEdits
-  });
 
   const bridgeConfig: LocalCopyBridgeConfig = {
     originalOrigin: parsedPage.origin,
@@ -105,6 +247,8 @@ export async function assembleExportFiles(params: AssembleExportParams): Promise
     originalPathname: parsedPage.pathname,
     exactMap: urlMap.exactMap,
     pathMap: urlMap.pathMap,
+    requestMap: urlMap.requestMap,
+    pageMap,
     blockExternalRequests: options.blockExternalRequests,
     disableExternalLinks: options.disableExternalLinks,
     includeStorage: options.includeStorage,
@@ -113,7 +257,30 @@ export async function assembleExportFiles(params: AssembleExportParams): Promise
   };
 
   const files = new Map<string, Uint8Array>();
-  files.set("index.html", encoder.encode(rewrittenHtml));
+
+  for (const { page, localPath } of pageEntries) {
+    const sourceHtml =
+      options.htmlMode === "original"
+        ? page.originalHtml?.trim()
+          ? page.originalHtml
+          : page.renderedHtml || ""
+        : page.renderedHtml?.trim()
+          ? page.renderedHtml
+          : page.originalHtml || "";
+
+    const rewritten = rewriteHtml(sourceHtml, {
+      originalUrl: page.url,
+      localFilePath: localPath,
+      urlMap,
+      pageMap,
+      adoptedStyles: page.adoptedStyles ?? (page.isEntry ? domSnapshot.adoptedStyles : undefined),
+      removedSelectors: page.removedSelectors ?? domSnapshot.removedSelectors,
+      disableExternalLinks: options.disableExternalLinks,
+      includeCustomEdits: options.includeCustomEdits
+    });
+    files.set(localPath, encoder.encode(rewritten));
+  }
+
   files.set("capture-map.js", encoder.encode(generateCaptureMapJs(bridgeConfig)));
   files.set("capture-map.json", encoder.encode(generateCaptureMapJson(bridgeConfig)));
   files.set("local-bridge.js", encoder.encode(generateLocalBridgeJs()));
@@ -130,7 +297,8 @@ export async function assembleExportFiles(params: AssembleExportParams): Promise
         disableExternalLinks: options.disableExternalLinks,
         blockExternalRequests: options.blockExternalRequests,
         includeStorage: options.includeStorage,
-        includeCustomEdits: options.includeCustomEdits
+        includeCustomEdits: options.includeCustomEdits,
+        pageCount: pageEntries.length
       })
     )
   );
@@ -146,6 +314,23 @@ export async function assembleExportFiles(params: AssembleExportParams): Promise
       const cssText = decoder.decode(resource.body);
       const rewrittenCss = rewriteCss(cssText, normalizedUrl, localPath, urlMap);
       files.set(localPath, encoder.encode(rewrittenCss));
+    } else if (resource.category === "html") {
+      const iframeSnap = iframeByNorm.get(normalizedUrl);
+      const rawHtml =
+        iframeSnap && (options.htmlMode === "rendered" || resource.body.byteLength === 0)
+          ? iframeSnap.renderedHtml
+          : decoder.decode(resource.body);
+      const rewrittenFrame = rewriteHtml(rawHtml, {
+        originalUrl: resource.url,
+        localFilePath: localPath,
+        urlMap,
+        pageMap,
+        adoptedStyles: iframeSnap?.adoptedStyles,
+        disableExternalLinks: options.disableExternalLinks,
+        includeCustomEdits: false,
+        isIframe: true
+      });
+      files.set(localPath, encoder.encode(rewrittenFrame));
     } else {
       // Binary-safe pass-through for images, tiles, fonts, media, WASM, and JS/JSON.
       files.set(localPath, resource.body);

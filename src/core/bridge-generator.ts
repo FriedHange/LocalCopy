@@ -4,6 +4,8 @@ export interface LocalCopyBridgeConfig {
   originalPathname: string;
   exactMap: Record<string, string>;
   pathMap: Record<string, string>;
+  requestMap?: Record<string, string>;
+  pageMap?: Record<string, string>;
   blockExternalRequests: boolean;
   disableExternalLinks: boolean;
   includeStorage: boolean;
@@ -23,7 +25,9 @@ export function generateCaptureMapJson(config: LocalCopyBridgeConfig): string {
       originalUrl: config.originalUrl,
       originalPathname: config.originalPathname,
       exactMap: config.exactMap,
-      pathMap: config.pathMap
+      pathMap: config.pathMap,
+      requestMap: config.requestMap ?? {},
+      pageMap: config.pageMap ?? {}
     },
     null,
     2
@@ -51,12 +55,18 @@ export function generateLocalBridgeJs(): string {
     originalPathname: window.location.pathname,
     exactMap: {},
     pathMap: {},
+    requestMap: {},
+    pageMap: {},
     blockExternalRequests: true,
     disableExternalLinks: true,
     includeStorage: true,
     localStorageSnapshot: {},
     sessionStorageSnapshot: {}
   };
+  var rootPrefix =
+    typeof window.__LOCALCOPY_ROOT_PREFIX__ === "string"
+      ? window.__LOCALCOPY_ROOT_PREFIX__
+      : "./";
 
   var TRANSPARENT_PNG_BASE64 =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
@@ -107,12 +117,111 @@ export function generateLocalBridgeJs(): string {
   hydrateStorage();
 
   // ---------------------------------------------------------------------------
-  // 2. URL Resolution & Classification Helpers
+  // 2. URL Resolution, Body Hashing & Classification Helpers
   // ---------------------------------------------------------------------------
   function toLocalRelative(mappedPath) {
     if (!mappedPath) return null;
     if (mappedPath.indexOf("./") === 0 || mappedPath.indexOf("../") === 0) return mappedPath;
-    return "./" + mappedPath.replace(/^\\/+/, "");
+    return rootPrefix + mappedPath.replace(/^\\/+/, "");
+  }
+
+  function stableJsonStringify(val) {
+    if (val === null || typeof val !== "object") return JSON.stringify(val);
+    if (Array.isArray(val)) {
+      var arr = [];
+      for (var i = 0; i < val.length; i++) arr.push(stableJsonStringify(val[i]));
+      return "[" + arr.join(",") + "]";
+    }
+    var keys = Object.keys(val).sort();
+    var pairs = [];
+    for (var k = 0; k < keys.length; k++) {
+      var key = keys[k];
+      if (val[key] === undefined) continue;
+      pairs.push(JSON.stringify(key) + ":" + stableJsonStringify(val[key]));
+    }
+    return "{" + pairs.join(",") + "}";
+  }
+
+  function canonicalizeBody(raw) {
+    var sliced = raw.length > 524288 ? raw.slice(0, 524288) : raw;
+    var trimmed = sliced.trim();
+    if (!trimmed) return "";
+    var first = trimmed.charAt(0);
+    if (first === "{" || first === "[") {
+      try {
+        return stableJsonStringify(JSON.parse(trimmed));
+      } catch (_err) {
+        // Fall through to plain-text normalization.
+      }
+    }
+    return trimmed.replace(/\\r\\n/g, "\\n");
+  }
+
+  function fnv1a32(str, seed) {
+    var h = seed >>> 0;
+    for (var i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+    var hex = h.toString(16);
+    while (hex.length < 8) hex = "0" + hex;
+    return hex;
+  }
+
+  function hashBodySync(raw) {
+    if (!raw) return "";
+    var canonical = canonicalizeBody(String(raw));
+    if (!canonical) return "";
+    return fnv1a32(canonical, 0x811c9dc5) + fnv1a32(canonical, 0x9e3779b9);
+  }
+
+  function extractBodyTextSync(body) {
+    if (body == null) return "";
+    if (typeof body === "string") return body;
+    if (typeof URLSearchParams !== "undefined" && body instanceof URLSearchParams) {
+      var sorted = new URLSearchParams();
+      var keys = [];
+      body.forEach(function (_v, k) {
+        if (keys.indexOf(k) === -1) keys.push(k);
+      });
+      keys.sort();
+      for (var i = 0; i < keys.length; i++) {
+        var vals = body.getAll(keys[i]);
+        for (var j = 0; j < vals.length; j++) sorted.append(keys[i], vals[j]);
+      }
+      return sorted.toString();
+    }
+    if (typeof ArrayBuffer !== "undefined") {
+      try {
+        var view = null;
+        if (body instanceof ArrayBuffer) {
+          view = new Uint8Array(body);
+        } else if (ArrayBuffer.isView && ArrayBuffer.isView(body)) {
+          view = new Uint8Array(body.buffer, body.byteOffset, body.byteLength);
+        }
+        if (view && typeof TextDecoder !== "undefined") {
+          return new TextDecoder("utf-8", { fatal: false }).decode(view);
+        }
+      } catch (_err) {
+        return "";
+      }
+    }
+    if (typeof FormData !== "undefined" && body instanceof FormData) {
+      var fd = new URLSearchParams();
+      var fkeys = [];
+      body.forEach(function (_v, k) {
+        if (fkeys.indexOf(k) === -1) fkeys.push(k);
+      });
+      fkeys.sort();
+      for (var fi = 0; fi < fkeys.length; fi++) {
+        var fvals = body.getAll(fkeys[fi]);
+        for (var fj = 0; fj < fvals.length; fj++) {
+          if (typeof fvals[fj] === "string") fd.append(fkeys[fi], fvals[fj]);
+        }
+      }
+      return fd.toString();
+    }
+    return "";
   }
 
   function resolveFromParsed(parsed) {
@@ -130,6 +239,20 @@ export function generateLocalBridgeJs(): string {
 
     if (paths[parsed.pathname]) return toLocalRelative(paths[parsed.pathname]);
 
+    return null;
+  }
+
+  function resolveRequestFromParsed(parsed, method, bodyHash) {
+    var rm = cfg.requestMap || {};
+    var noHash = parsed.origin + parsed.pathname + parsed.search;
+    var pathWithSearch = parsed.pathname + parsed.search;
+    var suffix = bodyHash ? "#body=" + bodyHash : "";
+    if (suffix) {
+      if (rm[method + " " + noHash + suffix]) return toLocalRelative(rm[method + " " + noHash + suffix]);
+      if (rm[method + " " + pathWithSearch + suffix]) return toLocalRelative(rm[method + " " + pathWithSearch + suffix]);
+    }
+    if (rm[method + " " + noHash]) return toLocalRelative(rm[method + " " + noHash]);
+    if (rm[method + " " + pathWithSearch]) return toLocalRelative(rm[method + " " + pathWithSearch]);
     return null;
   }
 
@@ -161,6 +284,65 @@ export function generateLocalBridgeJs(): string {
     return null;
   }
 
+  function resolveRequestUrl(inputUrl, method, bodyText) {
+    var upper = String(method || "GET").toUpperCase();
+    if (upper !== "GET" && upper !== "HEAD") {
+      var raw = inputUrl == null ? "" : String(inputUrl).trim();
+      if (raw && raw.charAt(0) !== "#" && !SKIP_SCHEME_RE.test(raw) && !OUTBOUND_SCHEME_RE.test(raw)) {
+        var bodyHash = bodyText ? hashBodySync(bodyText) : "";
+        try {
+          var hitOrig = resolveRequestFromParsed(new URL(raw, cfg.originalUrl), upper, bodyHash);
+          if (hitOrig) return hitOrig;
+        } catch (_err) {}
+        try {
+          var hitLoc = resolveRequestFromParsed(new URL(raw, window.location.href), upper, bodyHash);
+          if (hitLoc) return hitLoc;
+        } catch (_err) {}
+      }
+    }
+    return resolveLocalUrl(inputUrl);
+  }
+
+  function resolvePageUrl(inputUrl) {
+    var pm = cfg.pageMap || {};
+    var raw = inputUrl == null ? "" : String(inputUrl).trim();
+    if (!raw || raw.charAt(0) === "#" || SKIP_SCHEME_RE.test(raw) || OUTBOUND_SCHEME_RE.test(raw)) {
+      return null;
+    }
+    var bases = [cfg.originalUrl, window.location.href];
+    for (var bi = 0; bi < bases.length; bi++) {
+      try {
+        var target = new URL(raw, bases[bi]);
+        if (target.protocol !== "http:" && target.protocol !== "https:") continue;
+        var hash = target.hash || "";
+        var noHash = target.origin + target.pathname + target.search;
+        var noQuery = target.origin + target.pathname;
+        var pathWithSearch = target.pathname + target.search;
+        var toggled =
+          target.pathname.length > 1 && target.pathname.charAt(target.pathname.length - 1) === "/"
+            ? target.pathname.slice(0, -1)
+            : target.pathname !== "/"
+              ? target.pathname + "/"
+              : target.pathname;
+        var keys = [
+          noHash,
+          noQuery,
+          target.origin + toggled + target.search,
+          target.origin + toggled
+        ];
+        if (target.origin === cfg.originalOrigin || target.origin === window.location.origin) {
+          keys.push(pathWithSearch, target.pathname, toggled + target.search, toggled);
+        }
+        for (var ki = 0; ki < keys.length; ki++) {
+          if (pm[keys[ki]]) {
+            return toLocalRelative(pm[keys[ki]]) + hash;
+          }
+        }
+      } catch (_err) {}
+    }
+    return null;
+  }
+
   function isAlreadyLocalFile(rawUrl) {
     var raw = String(rawUrl || "").trim();
     if (!raw) return true;
@@ -169,6 +351,9 @@ export function generateLocalBridgeJs(): string {
       raw.indexOf("./css/") === 0 ||
       raw.indexOf("./js/") === 0 ||
       raw.indexOf("./assets/") === 0 ||
+      raw.indexOf("./pages/") === 0 ||
+      raw.indexOf("pages/") === 0 ||
+      raw.indexOf("../") === 0 ||
       raw === "./capture-map.js" ||
       raw === "./local-bridge.js" ||
       raw === "./custom-edits.css" ||
@@ -184,6 +369,7 @@ export function generateLocalBridgeJs(): string {
           parsed.pathname.indexOf("/css/") === 0 ||
           parsed.pathname.indexOf("/js/") === 0 ||
           parsed.pathname.indexOf("/assets/") === 0 ||
+          parsed.pathname.indexOf("/pages/") === 0 ||
           parsed.pathname === "/index.html" ||
           parsed.pathname === "/"
         ) {
@@ -215,6 +401,7 @@ export function generateLocalBridgeJs(): string {
     if (/^(?:javascript:|data:|blob:)/i.test(raw)) return false;
     if (OUTBOUND_SCHEME_RE.test(raw)) return true;
     if (isAlreadyLocalFile(raw)) return false;
+    if (resolvePageUrl(raw)) return false;
     if (resolveLocalUrl(raw)) return false;
 
     try {
@@ -261,77 +448,168 @@ export function generateLocalBridgeJs(): string {
   }
 
   // ---------------------------------------------------------------------------
-  // 3. Intercept window.fetch
+  // 3. Intercept window.fetch (supports method + URL + bodyHash keying)
   // ---------------------------------------------------------------------------
   if (typeof window.fetch === "function") {
     var originalFetch = window.fetch.bind(window);
     window.fetch = function (input, init) {
+      var isReq = typeof Request !== "undefined" && input instanceof Request;
       var urlStr =
         typeof input === "string"
           ? input
           : input && typeof input === "object" && "url" in input
             ? input.url
             : String(input);
+      var method = String(
+        (init && init.method) || (isReq ? input.method : "GET") || "GET"
+      ).toUpperCase();
+      var isNonGet = method !== "GET" && method !== "HEAD";
 
-      var mapped = resolveLocalUrl(urlStr);
-      if (mapped) {
-        var safeInit = init ? Object.assign({}, init) : undefined;
-        if (safeInit && "integrity" in safeInit) delete safeInit.integrity;
-        if (typeof Request !== "undefined" && input instanceof Request) {
-          var clonedInit = Object.assign({}, safeInit || {}, {
-            method: input.method,
-            headers: input.headers,
-            credentials: "same-origin",
-            signal: safeInit && "signal" in safeInit ? safeInit.signal : input.signal
-          });
-          delete clonedInit.integrity;
-          if (input.method !== "GET" && input.method !== "HEAD") {
-            return originalFetch(new Request(mapped, clonedInit));
+      function dispatchWithBody(bodyText) {
+        var mapped = resolveRequestUrl(urlStr, method, bodyText);
+        if (mapped) {
+          var safeInit = init ? Object.assign({}, init) : undefined;
+          if (safeInit && "integrity" in safeInit) delete safeInit.integrity;
+          if (isNonGet) {
+            // Serve captured POST/GraphQL payloads via GET so static servers never return 501.
+            var getInit = {
+              method: "GET",
+              credentials: "same-origin",
+              signal: safeInit && "signal" in safeInit ? safeInit.signal : isReq ? input.signal : undefined
+            };
+            return originalFetch(mapped, getInit);
           }
-          return originalFetch(mapped, clonedInit);
+          if (isReq) {
+            var clonedInit = Object.assign({}, safeInit || {}, {
+              method: input.method,
+              headers: input.headers,
+              credentials: "same-origin",
+              signal: safeInit && "signal" in safeInit ? safeInit.signal : input.signal
+            });
+            delete clonedInit.integrity;
+            return originalFetch(mapped, clonedInit);
+          }
+          return originalFetch(mapped, safeInit);
         }
-        return originalFetch(mapped, safeInit);
+
+        if (cfg.blockExternalRequests && isRemoteUncapturedRequest(urlStr)) {
+          if (isTileLikeUrl(urlStr)) {
+            return Promise.resolve(new Response(null, { status: 404, statusText: "Not Found" }));
+          }
+          if (IMAGE_EXT_RE.test(urlStr)) {
+            return Promise.resolve(
+              new Response(decodeBase64ToBytes(TRANSPARENT_PNG_BASE64), {
+                status: 200,
+                headers: { "Content-Type": "image/png" }
+              })
+            );
+          }
+          return Promise.resolve(new Response(null, { status: 204 }));
+        }
+
+        return originalFetch(input, init);
       }
 
-      if (cfg.blockExternalRequests && isRemoteUncapturedRequest(urlStr)) {
-        if (isTileLikeUrl(urlStr)) {
-          return Promise.resolve(new Response(null, { status: 404, statusText: "Not Found" }));
+      if (isNonGet) {
+        if (init && init.body != null) {
+          if (typeof Blob !== "undefined" && init.body instanceof Blob && typeof init.body.text === "function") {
+            return init.body.text().then(dispatchWithBody, function () { return dispatchWithBody(""); });
+          }
+          return dispatchWithBody(extractBodyTextSync(init.body));
         }
-        if (IMAGE_EXT_RE.test(urlStr)) {
-          return Promise.resolve(
-            new Response(decodeBase64ToBytes(TRANSPARENT_PNG_BASE64), {
-              status: 200,
-              headers: { "Content-Type": "image/png" }
-            })
-          );
+        if (isReq && !input.bodyUsed && typeof input.clone === "function") {
+          return input.clone().text().then(dispatchWithBody, function () { return dispatchWithBody(""); });
         }
-        return Promise.resolve(new Response(null, { status: 204 }));
       }
 
-      return originalFetch(input, init);
+      return dispatchWithBody("");
     };
   }
 
   // ---------------------------------------------------------------------------
-  // 4. Intercept XMLHttpRequest.prototype.open
+  // 4. Intercept XMLHttpRequest (supports method + URL + bodyHash keying)
   // ---------------------------------------------------------------------------
+  var originalXhrOpen = null;
+  var originalXhrSend = null;
+  var originalXhrSetHeader = null;
   if (typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype.open) {
-    var originalXhrOpen = XMLHttpRequest.prototype.open;
+    originalXhrOpen = XMLHttpRequest.prototype.open;
+    originalXhrSend = XMLHttpRequest.prototype.send;
+    originalXhrSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+
     XMLHttpRequest.prototype.open = function (method, url) {
       var args = Array.prototype.slice.call(arguments);
+      var upper = String(method || "GET").toUpperCase();
       var urlStr = String(url == null ? "" : url);
+
+      if (upper !== "GET" && upper !== "HEAD") {
+        this.__localcopyPending__ = {
+          method: upper,
+          url: urlStr,
+          args: args,
+          headers: []
+        };
+        return;
+      }
+
+      this.__localcopyPending__ = null;
       var mapped = resolveLocalUrl(urlStr);
       if (mapped) {
         args[1] = mapped;
       } else if (cfg.blockExternalRequests && isRemoteUncapturedRequest(urlStr)) {
         if (isTileLikeUrl(urlStr)) {
-          args[1] = "./__localcopy_missing_tile__";
+          args[1] = rootPrefix + "__localcopy_missing_tile__";
         } else {
           args[1] = IMAGE_EXT_RE.test(urlStr) ? TRANSPARENT_PNG_DATA_URL : "data:text/plain,";
         }
       }
       return originalXhrOpen.apply(this, args);
     };
+
+    if (originalXhrSetHeader) {
+      XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+        if (this.__localcopyPending__) {
+          this.__localcopyPending__.headers.push([name, value]);
+          return;
+        }
+        return originalXhrSetHeader.apply(this, arguments);
+      };
+    }
+
+    if (originalXhrSend) {
+      XMLHttpRequest.prototype.send = function (body) {
+        var pending = this.__localcopyPending__;
+        if (pending) {
+          this.__localcopyPending__ = null;
+          var bodyText = extractBodyTextSync(body);
+          var mapped = resolveRequestUrl(pending.url, pending.method, bodyText);
+          if (mapped) {
+            var getArgs = ["GET", mapped].concat(pending.args.slice(2));
+            originalXhrOpen.apply(this, getArgs);
+            if (originalXhrSetHeader) {
+              for (var hi = 0; hi < pending.headers.length; hi++) {
+                var hname = String(pending.headers[hi][0] || "").toLowerCase();
+                if (hname === "content-length" || hname === "content-type") continue;
+                try { originalXhrSetHeader.call(this, pending.headers[hi][0], pending.headers[hi][1]); } catch (_e) {}
+              }
+            }
+            return originalXhrSend.call(this, null);
+          }
+          if (cfg.blockExternalRequests && isRemoteUncapturedRequest(pending.url)) {
+            var stubArgs = ["GET", "data:text/plain,"].concat(pending.args.slice(2));
+            originalXhrOpen.apply(this, stubArgs);
+            return originalXhrSend.call(this, null);
+          }
+          originalXhrOpen.apply(this, pending.args);
+          if (originalXhrSetHeader) {
+            for (var ri = 0; ri < pending.headers.length; ri++) {
+              try { originalXhrSetHeader.call(this, pending.headers[ri][0], pending.headers[ri][1]); } catch (_e) {}
+            }
+          }
+        }
+        return originalXhrSend.apply(this, arguments);
+      };
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -467,12 +745,17 @@ export function generateLocalBridgeJs(): string {
   }
 
   function buildWorkerBootstrap(absTarget, isModule) {
+    var baseRootHref = window.location.href;
+    try {
+      baseRootHref = new URL(rootPrefix, window.location.href).href;
+    } catch (_err) {}
     var workerCfg = {
       originalUrl: cfg.originalUrl,
       exactMap: cfg.exactMap || {},
       pathMap: cfg.pathMap || {},
+      requestMap: cfg.requestMap || {},
       blockExternalRequests: Boolean(cfg.blockExternalRequests),
-      baseHref: window.location.href
+      baseHref: baseRootHref
     };
     var cfgJson = JSON.stringify(workerCfg);
     var targetJson = JSON.stringify(absTarget);
@@ -493,13 +776,20 @@ export function generateLocalBridgeJs(): string {
       "var TILE_RE=/(?:\\\\/tiles?\\\\/|\\\\/-?\\\\d{1,3}\\\\/-?\\\\d{1,7}\\\\/-?\\\\d{1,7}(?:\\\\.[a-z0-9]{2,5})?(?:[?#]|$)|[?&]z=-?\\\\d+.*[?&]x=-?\\\\d+|[?&]x=-?\\\\d+.*[?&]z=-?\\\\d+|\\\\.(?:pbf|mvt)(?:[?#]|$))/i;",
       "var SKIP_RE=/^(?:data:|blob:|javascript:|about:|chrome-extension:|moz-extension:)/i;",
       "function toAbsLocal(p){if(!p)return null;var r=p.indexOf('./')===0||p.indexOf('../')===0?p:'./'+p.replace(/^\\\\/+/,'');try{return new URL(r,cfg.baseHref).href;}catch(_){return r;}}",
+      "function sjs(v){if(v===null||typeof v!=='object')return JSON.stringify(v);if(Array.isArray(v)){var a=[];for(var i=0;i<v.length;i++)a.push(sjs(v[i]));return '['+a.join(',')+']';}var ks=Object.keys(v).sort(),ps=[];for(var k=0;k<ks.length;k++){var key=ks[k];if(v[key]===undefined)continue;ps.push(JSON.stringify(key)+':'+sjs(v[key]));}return '{'+ps.join(',')+'}';}",
+      "function cbody(raw){var s=raw.length>524288?raw.slice(0,524288):raw;var t=s.trim();if(!t)return '';var f=t.charAt(0);if(f==='{'||f==='['){try{return sjs(JSON.parse(t));}catch(_){}}return t.replace(/\\\\r\\\\n/g,'\\\\n');}",
+      "function fnv(str,seed){var h=seed>>>0;for(var i=0;i<str.length;i++){h^=str.charCodeAt(i);h=Math.imul(h,0x01000193)>>>0;}var x=h.toString(16);while(x.length<8)x='0'+x;return x;}",
+      "function hbody(raw){if(!raw)return '';var c=cbody(String(raw));return c?fnv(c,0x811c9dc5)+fnv(c,0x9e3779b9):'';}",
+      "function btxt(b){if(b==null)return '';if(typeof b==='string')return b;if(typeof URLSearchParams!=='undefined'&&b instanceof URLSearchParams){var s=new URLSearchParams(),ks=[];b.forEach(function(_v,k){if(ks.indexOf(k)===-1)ks.push(k);});ks.sort();for(var i=0;i<ks.length;i++){var vs=b.getAll(ks[i]);for(var j=0;j<vs.length;j++)s.append(ks[i],vs[j]);}return s.toString();}if(typeof ArrayBuffer!=='undefined'&&typeof TextDecoder!=='undefined'){try{var v=b instanceof ArrayBuffer?new Uint8Array(b):(ArrayBuffer.isView&&ArrayBuffer.isView(b)?new Uint8Array(b.buffer,b.byteOffset,b.byteLength):null);if(v)return new TextDecoder('utf-8',{fatal:false}).decode(v);}catch(_){}}return '';}",
       "function lookup(u){if(!u)return null;var ex=cfg.exactMap,pm=cfg.pathMap;var nh=u.origin+u.pathname+u.search;if(ex[nh])return toAbsLocal(ex[nh]);var nq=u.origin+u.pathname;if(ex[nq])return toAbsLocal(ex[nq]);var ps=u.pathname+u.search;if(pm[ps])return toAbsLocal(pm[ps]);if(pm[u.pathname])return toAbsLocal(pm[u.pathname]);return null;}",
+      "function lookupReq(u,m,bh){if(!u)return null;var rm=cfg.requestMap||{};var nh=u.origin+u.pathname+u.search,ps=u.pathname+u.search,sf=bh?'#body='+bh:'';if(sf){if(rm[m+' '+nh+sf])return toAbsLocal(rm[m+' '+nh+sf]);if(rm[m+' '+ps+sf])return toAbsLocal(rm[m+' '+ps+sf]);}if(rm[m+' '+nh])return toAbsLocal(rm[m+' '+nh]);if(rm[m+' '+ps])return toAbsLocal(rm[m+' '+ps]);return null;}",
       "function resolveUrl(input){if(input==null)return null;var s=String(input).trim();if(!s||s.charAt(0)==='#'||SKIP_RE.test(s))return null;try{var a=lookup(new URL(s,cfg.originalUrl));if(a)return a;}catch(_){}try{var b=lookup(new URL(s,cfg.baseHref));if(b)return b;}catch(_){}return null;}",
-      "function isLocal(s){try{var u=new URL(s,cfg.baseHref);var base=new URL(cfg.baseHref);return u.origin===base.origin&&(u.pathname.indexOf('/assets/')===0||u.pathname.indexOf('/js/')===0||u.pathname.indexOf('/css/')===0);}catch(_){return false;}}",
+      "function resolveReq(input,method,bodyText){var up=String(method||'GET').toUpperCase();if(up!=='GET'&&up!=='HEAD'){var s=input==null?'':String(input).trim();if(s&&s.charAt(0)!=='#'&&!SKIP_RE.test(s)){var bh=bodyText?hbody(bodyText):'';try{var a=lookupReq(new URL(s,cfg.originalUrl),up,bh);if(a)return a;}catch(_){}try{var b=lookupReq(new URL(s,cfg.baseHref),up,bh);if(b)return b;}catch(_){}}}return resolveUrl(input);}",
+      "function isLocal(s){try{var u=new URL(s,cfg.baseHref);var base=new URL(cfg.baseHref);return u.origin===base.origin&&(u.pathname.indexOf('/assets/')===0||u.pathname.indexOf('/js/')===0||u.pathname.indexOf('/css/')===0||u.pathname.indexOf('/pages/')===0);}catch(_){return false;}}",
       "function isRemote(s){if(!s||SKIP_RE.test(s)||isLocal(s)||resolveUrl(s))return false;try{var u=new URL(s,cfg.baseHref);return u.protocol==='http:'||u.protocol==='https:';}catch(_){return false;}}",
       "function b64(v){var bin=atob(v),out=new Uint8Array(bin.length);for(var i=0;i<bin.length;i++)out[i]=bin.charCodeAt(i);return out;}",
-      "if(typeof self.fetch==='function'){var _f=self.fetch.bind(self);self.fetch=function(inp,init){var u=typeof inp==='string'?inp:(inp&&typeof inp==='object'&&'url' in inp?inp.url:String(inp));var m=resolveUrl(u);if(m){var si=init?Object.assign({},init):undefined;if(si&&'integrity' in si)delete si.integrity;if(typeof Request!=='undefined'&&inp instanceof Request){var ci=Object.assign({},si||{},{method:inp.method,headers:inp.headers,credentials:'same-origin',signal:si&&'signal' in si?si.signal:inp.signal});delete ci.integrity;return inp.method!=='GET'&&inp.method!=='HEAD'?_f(new Request(m,ci)):_f(m,ci);}return _f(m,si);}if(cfg.blockExternalRequests&&isRemote(u)){if(TILE_RE.test(u))return Promise.resolve(new Response(null,{status:404,statusText:'Not Found'}));if(IMG_RE.test(u))return Promise.resolve(new Response(b64(PNG_B64),{status:200,headers:{'Content-Type':'image/png'}}));return Promise.resolve(new Response(null,{status:204}));}return _f(inp,init);};}",
-      "if(typeof XMLHttpRequest!=='undefined'&&XMLHttpRequest.prototype.open){var _x=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(method,url){var args=Array.prototype.slice.call(arguments);var s=String(url==null?'':url);var m=resolveUrl(s);if(m){args[1]=m;}else if(cfg.blockExternalRequests&&isRemote(s)){args[1]=TILE_RE.test(s)?toAbsLocal('__localcopy_missing_tile__'):(IMG_RE.test(s)?PNG_DATA:'data:text/plain,');}return _x.apply(this,args);};}",
+      "if(typeof self.fetch==='function'){var _f=self.fetch.bind(self);self.fetch=function(inp,init){var isR=typeof Request!=='undefined'&&inp instanceof Request;var u=typeof inp==='string'?inp:(inp&&typeof inp==='object'&&'url' in inp?inp.url:String(inp));var mt=String((init&&init.method)||(isR?inp.method:'GET')||'GET').toUpperCase();var ng=mt!=='GET'&&mt!=='HEAD';function go(bt){var m=resolveReq(u,mt,bt);if(m){var si=init?Object.assign({},init):undefined;if(si&&'integrity' in si)delete si.integrity;if(ng)return _f(m,{method:'GET',credentials:'same-origin',signal:si&&'signal' in si?si.signal:(isR?inp.signal:undefined)});if(isR){var ci=Object.assign({},si||{},{method:inp.method,headers:inp.headers,credentials:'same-origin',signal:si&&'signal' in si?si.signal:inp.signal});delete ci.integrity;return _f(m,ci);}return _f(m,si);}if(cfg.blockExternalRequests&&isRemote(u)){if(TILE_RE.test(u))return Promise.resolve(new Response(null,{status:404,statusText:'Not Found'}));if(IMG_RE.test(u))return Promise.resolve(new Response(b64(PNG_B64),{status:200,headers:{'Content-Type':'image/png'}}));return Promise.resolve(new Response(null,{status:204}));}return _f(inp,init);}if(ng){if(init&&init.body!=null){if(typeof Blob!=='undefined'&&init.body instanceof Blob&&typeof init.body.text==='function')return init.body.text().then(go,function(){return go('');});return go(btxt(init.body));}if(isR&&!inp.bodyUsed&&typeof inp.clone==='function')return inp.clone().text().then(go,function(){return go('');});}return go('');};}",
+      "if(typeof XMLHttpRequest!=='undefined'&&XMLHttpRequest.prototype.open){var _x=XMLHttpRequest.prototype.open,_xs=XMLHttpRequest.prototype.send,_xh=XMLHttpRequest.prototype.setRequestHeader;XMLHttpRequest.prototype.open=function(method,url){var args=Array.prototype.slice.call(arguments);var up=String(method||'GET').toUpperCase();var s=String(url==null?'':url);if(up!=='GET'&&up!=='HEAD'){this.__lcp={m:up,u:s,a:args,h:[]};return;}this.__lcp=null;var m=resolveUrl(s);if(m){args[1]=m;}else if(cfg.blockExternalRequests&&isRemote(s)){args[1]=TILE_RE.test(s)?toAbsLocal('__localcopy_missing_tile__'):(IMG_RE.test(s)?PNG_DATA:'data:text/plain,');}return _x.apply(this,args);};if(_xh){XMLHttpRequest.prototype.setRequestHeader=function(k,v){if(this.__lcp){this.__lcp.h.push([k,v]);return;}return _xh.apply(this,arguments);};}if(_xs){XMLHttpRequest.prototype.send=function(body){var p=this.__lcp;if(p){this.__lcp=null;var m=resolveReq(p.u,p.m,btxt(body));if(m){_x.apply(this,['GET',m].concat(p.a.slice(2)));if(_xh){for(var i=0;i<p.h.length;i++){var hk=String(p.h[i][0]||'').toLowerCase();if(hk==='content-length'||hk==='content-type')continue;try{_xh.call(this,p.h[i][0],p.h[i][1]);}catch(_){}}}return _xs.call(this,null);}if(cfg.blockExternalRequests&&isRemote(p.u)){_x.apply(this,['GET','data:text/plain,'].concat(p.a.slice(2)));return _xs.call(this,null);}_x.apply(this,p.a);if(_xh){for(var j=0;j<p.h.length;j++){try{_xh.call(this,p.h[j][0],p.h[j][1]);}catch(_){}}}}return _xs.apply(this,arguments);};}}",
       isModule ? loadLine : "",
       "})();",
       isModule ? "" : loadLine
@@ -697,6 +987,11 @@ export function generateLocalBridgeJs(): string {
     if (OriginalRevokeObjectURL && typeof URL !== "undefined" && URL.revokeObjectURL !== OriginalRevokeObjectURL) {
       URL.revokeObjectURL = OriginalRevokeObjectURL;
     }
+    if (originalXhrOpen && typeof XMLHttpRequest !== "undefined" && XMLHttpRequest.prototype) {
+      XMLHttpRequest.prototype.open = originalXhrOpen;
+      if (originalXhrSend) XMLHttpRequest.prototype.send = originalXhrSend;
+      if (originalXhrSetHeader) XMLHttpRequest.prototype.setRequestHeader = originalXhrSetHeader;
+    }
     if (originalCssSetProperty && typeof CSSStyleDeclaration !== "undefined" && CSSStyleDeclaration.prototype) {
       CSSStyleDeclaration.prototype.setProperty = originalCssSetProperty;
       originalCssSetProperty = null;
@@ -841,10 +1136,30 @@ export function generateLocalBridgeJs(): string {
     }
   }
 
+  // Multi-page dynamic link click routing (works whether disableExternalLinks is on or off).
+  function onPageLinkClick(e) {
+    if (e.defaultPrevented) return;
+    if (!e.target || !e.target.closest) return;
+    var anchor = e.target.closest("a[href]");
+    if (!anchor) return;
+    var href = anchor.getAttribute("href");
+    if (!href || isAlreadyLocalFile(href)) return;
+    var localPage = resolvePageUrl(href);
+    if (localPage) {
+      e.preventDefault();
+      window.location.assign(localPage);
+    }
+  }
+  document.addEventListener("click", onPageLinkClick, false);
+  activeListeners.push(["click", onPageLinkClick]);
+
   installOutboundGuards();
 
   window.__LOCALCOPY_BRIDGE__ = {
     resolveLocalUrl: resolveLocalUrl,
+    resolveRequestUrl: resolveRequestUrl,
+    resolvePageUrl: resolvePageUrl,
+    hashBodySync: hashBodySync,
     isOutboundNavigation: isOutboundNavigation,
     neutralizeElement: neutralizeElement,
     buildWorkerBootstrap: buildWorkerBootstrap,

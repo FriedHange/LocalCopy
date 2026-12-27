@@ -1,8 +1,9 @@
+import { buildRequestKey, hashRequestBodySync } from "../core/request-key";
+import { isTrackerUrl } from "../core/tracker-filter";
 import { classifyAsset, normalizeUrl } from "../core/url-mapper";
 import { base64ToUint8Array, ext } from "../shared/browser-api";
 import {
   createIdleWaiter,
-  hashRequestBody,
   normalizeHeaders,
   shouldCaptureMethodAndMime,
   shouldCaptureStatus,
@@ -16,6 +17,7 @@ interface TrackedRequest {
   url: string;
   method: string;
   postData?: string;
+  hasPostData?: boolean;
   resourceType: string;
   mimeType: string;
   status: number;
@@ -151,6 +153,10 @@ export class CdpRecorder implements NetworkRecorder {
     if (method === "Network.requestWillBeSent") {
       const url: string = params.request?.url ?? "";
       if (!shouldCaptureUrl(url)) return;
+      if (state.callbacks.filterTrackers !== false && isTrackerUrl(url, state.callbacks.sessionOrigin)) {
+        state.callbacks.onFiltered?.(url);
+        return;
+      }
       const isMainFrame =
         params.type === "Document" &&
         (state.mainFrameId ? params.frameId === state.mainFrameId : true);
@@ -158,6 +164,7 @@ export class CdpRecorder implements NetworkRecorder {
         url,
         method: params.request?.method ?? "GET",
         postData: params.request?.postData,
+        hasPostData: Boolean(params.request?.hasPostData),
         resourceType: params.type ?? "Other",
         mimeType: "",
         status: 0,
@@ -198,9 +205,26 @@ export class CdpRecorder implements NetworkRecorder {
     req: TrackedRequest
   ): Promise<void> {
     if (!shouldCaptureUrl(req.url)) return;
+    if (state.callbacks.filterTrackers !== false && isTrackerUrl(req.url, state.callbacks.sessionOrigin)) {
+      state.callbacks.onFiltered?.(req.url);
+      return;
+    }
     if (!shouldCaptureStatus(req.status)) return;
     const mimeType = req.mimeType || stripMimeParams(req.headers["content-type"] ?? "");
     if (!shouldCaptureMethodAndMime(req.method, mimeType)) return;
+
+    let postData = req.postData;
+    const upperMethod = (req.method || "GET").toUpperCase();
+    if (upperMethod !== "GET" && upperMethod !== "HEAD" && req.hasPostData && !postData) {
+      try {
+        const res = await this.sendCommand(tabId, "Network.getRequestPostData", { requestId });
+        if (typeof res?.postData === "string") {
+          postData = res.postData;
+        }
+      } catch {
+        // Post data may be unavailable after eviction or redirect.
+      }
+    }
 
     let responseBody: { body?: string; base64Encoded?: boolean } | null = null;
     try {
@@ -221,15 +245,15 @@ export class CdpRecorder implements NetworkRecorder {
     const normalized = normalizeUrl(req.url);
     if (!normalized) return;
 
-    const keySuffix =
-      req.method.toUpperCase() !== "GET" && req.postData
-        ? `#body=${await hashRequestBody(req.postData)}`
+    const bodyHash =
+      upperMethod !== "GET" && upperMethod !== "HEAD" && postData
+        ? hashRequestBodySync(postData)
         : "";
-    const normalizedKey = keySuffix ? `${normalized}${keySuffix}` : normalized;
+    const normalizedKey = buildRequestKey(upperMethod, normalized, bodyHash);
 
     const category = classifyAsset(req.url, mimeType, req.resourceType);
 
-    if (req.isMainFrame && !state.documentCaptured && mimeType.includes("html")) {
+    if (req.isMainFrame && mimeType.includes("html")) {
       state.documentCaptured = true;
       const htmlText = responseBody.base64Encoded
         ? new TextDecoder("utf-8", { fatal: false }).decode(bytes)
@@ -241,7 +265,7 @@ export class CdpRecorder implements NetworkRecorder {
       sessionId: state.sessionId,
       url: req.url,
       normalizedUrl: normalizedKey,
-      method: req.method,
+      method: upperMethod,
       status: req.status,
       mimeType,
       resourceType: req.resourceType,
@@ -249,7 +273,8 @@ export class CdpRecorder implements NetworkRecorder {
       body: bytes,
       headers: req.headers,
       timestamp: Date.now(),
-      size: bytes.byteLength
+      size: bytes.byteLength,
+      requestBodyHash: bodyHash || undefined
     });
   }
 }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildRequestKey, hashRequestBodySync } from "../src/core/request-key";
 import {
   buildUrlMap,
   classifyAsset,
@@ -6,6 +7,7 @@ import {
   extractJsonAssetUrls,
   lookupLocalPath,
   normalizeUrl,
+  routeUrlToLocalPath,
   sanitizePathSegment
 } from "../src/core/url-mapper";
 import type { CapturedResource } from "../src/shared/types";
@@ -107,5 +109,50 @@ describe("url-mapper", () => {
 
     const capped = extractJsonAssetUrls(escapedPayload, "https://example.com/api/data.json", 3);
     expect(capped.length).toBe(3);
+  });
+
+  it("keys POST /graphql payloads distinctly in requestMap without overwriting GET", async () => {
+    const pageUrl = "https://app.example.com/";
+    const endpoint = "https://app.example.com/graphql";
+    const h1 = hashRequestBodySync('{"query":"{ user { name } }"}');
+    const h2 = hashRequestBodySync('{"query":"{ posts { title } }"}');
+
+    const getRes = makeResource(endpoint, "application/json", "XHR");
+    const post1: CapturedResource = {
+      ...makeResource(endpoint, "application/json", "XHR"),
+      method: "POST",
+      normalizedUrl: buildRequestKey("POST", endpoint, h1),
+      requestBodyHash: h1
+    };
+    const post2: CapturedResource = {
+      ...makeResource(endpoint, "application/json", "XHR"),
+      method: "POST",
+      normalizedUrl: buildRequestKey("POST", endpoint, h2),
+      requestBodyHash: h2
+    };
+
+    const map = await buildUrlMap([getRes, post1, post2], pageUrl);
+    const getPath = map.exactMap[endpoint];
+    const p1Path = map.requestMap[`POST ${endpoint}#body=${h1}`];
+    const p2Path = map.requestMap[`POST ${endpoint}#body=${h2}`];
+
+    expect(getPath).toBeTruthy();
+    expect(p1Path).toBeTruthy();
+    expect(p2Path).toBeTruthy();
+    expect(p1Path).not.toBe(p2Path);
+    expect(p1Path).not.toBe(getPath);
+    expect(p2Path).not.toBe(getPath);
+  });
+
+  it("maps multi-page routes cleanly under pages/ with index.html for entry", async () => {
+    const used = new Set<string>();
+    const entryNorm = "https://site.example.com/";
+    expect(await routeUrlToLocalPath("https://site.example.com/", entryNorm, used)).toBe("index.html");
+    expect(await routeUrlToLocalPath("https://site.example.com/about", entryNorm, used)).toBe("pages/about.html");
+    expect(await routeUrlToLocalPath("https://site.example.com/guides/bosses/", entryNorm, used)).toBe(
+      "pages/guides/bosses.html"
+    );
+    const searchPath = await routeUrlToLocalPath("https://site.example.com/search?q=grub", entryNorm, used);
+    expect(searchPath).toMatch(/^pages\/search_[0-9a-f]{8}\.html$/);
   });
 });

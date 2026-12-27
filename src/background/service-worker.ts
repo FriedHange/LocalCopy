@@ -8,6 +8,7 @@ import {
   saveSession
 } from "../core/db";
 import { completeTilePyramids } from "../core/tile-completer";
+import { isTrackerUrl } from "../core/tracker-filter";
 import { classifyAsset, extractJsonAssetUrls, normalizeUrl } from "../core/url-mapper";
 import {
   base64ToUint8Array,
@@ -22,11 +23,13 @@ import {
   EMPTY_STATS,
   type AutoLoadResult,
   type BrowserCapabilities,
+  type CapturedPage,
   type CaptureSession,
   type CaptureStats,
   type ContentAutoLoadResult,
   type DomSnapshot,
   type FetchedAssetPayload,
+  type PickerState,
   type PortMessage,
   type PrepareExportPayload,
   type RuntimeRequest,
@@ -59,6 +62,8 @@ const panelPorts = new Set<chrome.runtime.Port>();
 const pendingBackfills = new Map<string, Promise<void>>();
 const sessionAbortControllers = new Map<string, AbortController>();
 const autoLoadControllers = new Map<number, AbortController>();
+const filteredCounts = new Map<string, number>();
+const navDebounceTimers = new Map<number, ReturnType<typeof setTimeout>>();
 let activeSessionId: string | null = null;
 let broadcastTimer: ReturnType<typeof setTimeout> | null = null;
 let lastErrorMessage: string | undefined;
@@ -106,6 +111,10 @@ async function buildSessionState(): Promise<SessionStatePayload> {
   const session = await getSession(sessionId);
   if (!session) {
     return { session: null, stats: { ...EMPTY_STATS }, lastError: lastErrorMessage };
+  }
+  const inMemFiltered = filteredCounts.get(sessionId);
+  if (typeof inMemFiltered === "number" && inMemFiltered > (session.filteredCount ?? 0)) {
+    session.filteredCount = inMemFiltered;
   }
   const stats = await getSessionStats(sessionId);
   return { session, stats, lastError: lastErrorMessage };
@@ -179,9 +188,11 @@ function getSessionAbortController(sessionId: string): AbortController {
 async function fetchResourceInBackground(
   url: string,
   pageOrigin: string,
-  callerSignal?: AbortSignal
+  callerSignal?: AbortSignal,
+  filterTrackers = true
 ): Promise<BackgroundFetchResult | null> {
   if (!shouldCaptureUrl(url) || callerSignal?.aborted) return null;
+  if (filterTrackers && isTrackerUrl(url, pageOrigin)) return null;
 
   const isSameOrigin = (() => {
     try {
@@ -253,10 +264,13 @@ function extractCssSubUrls(cssText: string, baseUrl: string): string[] {
 async function persistFetchedResource(
   sessionId: string,
   pageUrl: string,
-  item: BackgroundFetchResult
+  item: BackgroundFetchResult,
+  pageOrigin?: string,
+  filterTrackers = true
 ): Promise<boolean> {
   const normalized = normalizeUrl(item.url, pageUrl);
   if (!normalized) return false;
+  if (filterTrackers && isTrackerUrl(normalized, pageOrigin)) return false;
   const category = classifyAsset(item.url, item.mimeType);
   await putResource({
     sessionId,
@@ -275,12 +289,91 @@ async function persistFetchedResource(
   return true;
 }
 
+async function upsertSessionPage(
+  sessionId: string,
+  patch: {
+    url: string;
+    title?: string;
+    originalHtml?: string;
+    renderedHtml?: string;
+    adoptedStyles?: CapturedPage["adoptedStyles"];
+    removedSelectors?: string[];
+  }
+): Promise<void> {
+  const session = await getSession(sessionId);
+  if (!session || !patch.url) return;
+  const normalized = normalizeUrl(patch.url, session.url);
+  if (!normalized) return;
+
+  try {
+    const parsed = new URL(normalized);
+    if (session.origin && parsed.origin !== session.origin) return;
+  } catch {
+    return;
+  }
+
+  const pages = Array.isArray(session.pages) ? [...session.pages] : [];
+  const existingIdx = pages.findIndex((p) => p.normalizedUrl === normalized);
+  const now = Date.now();
+
+  if (existingIdx >= 0) {
+    const current = pages[existingIdx];
+    pages[existingIdx] = {
+      ...current,
+      url: patch.url || current.url,
+      title: patch.title || current.title,
+      originalHtml: patch.originalHtml?.trim() ? patch.originalHtml : current.originalHtml,
+      renderedHtml: patch.renderedHtml?.trim() ? patch.renderedHtml : current.renderedHtml,
+      adoptedStyles: patch.adoptedStyles ?? current.adoptedStyles,
+      removedSelectors: patch.removedSelectors ?? current.removedSelectors,
+      capturedAt: now
+    };
+  } else {
+    const isEntry = pages.length === 0;
+    pages.push({
+      url: patch.url,
+      normalizedUrl: normalized,
+      title: patch.title || session.title,
+      originalHtml: patch.originalHtml?.trim() ? patch.originalHtml : undefined,
+      renderedHtml: patch.renderedHtml?.trim() ? patch.renderedHtml : undefined,
+      adoptedStyles: patch.adoptedStyles,
+      removedSelectors: patch.removedSelectors,
+      capturedAt: now,
+      isEntry
+    });
+    if (isEntry) {
+      session.url = patch.url;
+      if (patch.originalHtml?.trim() && !session.originalDocumentHtml?.trim()) {
+        session.originalDocumentHtml = patch.originalHtml;
+      }
+    }
+  }
+
+  const entryNorm = normalizeUrl(session.url, session.url);
+  if (normalized === entryNorm && patch.originalHtml?.trim() && !session.originalDocumentHtml?.trim()) {
+    session.originalDocumentHtml = patch.originalHtml;
+  }
+
+  const inMemFiltered = filteredCounts.get(sessionId);
+  if (typeof inMemFiltered === "number") {
+    session.filteredCount = Math.max(session.filteredCount ?? 0, inMemFiltered);
+  }
+  session.pages = pages;
+  await saveSession(session);
+  scheduleBroadcast();
+}
+
 async function ensureOriginalDocumentHtml(
   session: CaptureSession,
   signal?: AbortSignal
 ): Promise<void> {
   if (session.originalDocumentHtml?.trim() || signal?.aborted) return;
-  const fetched = await fetchResourceInBackground(session.url, session.origin, signal);
+  const fetched = await fetchResourceInBackground(
+    session.url,
+    session.origin,
+    signal,
+    session.filterTrackers !== false
+  );
   if (!fetched || !fetched.mimeType.includes("html") || fetched.body.byteLength === 0) return;
   const htmlText = new TextDecoder("utf-8", { fatal: false }).decode(fetched.body);
   if (!htmlText.trim()) return;
@@ -289,6 +382,10 @@ async function ensureOriginalDocumentHtml(
     current.originalDocumentHtml = htmlText;
     await saveSession(current);
   }
+  await upsertSessionPage(session.sessionId, {
+    url: session.url,
+    originalHtml: htmlText
+  });
 }
 
 async function fetchMissingBatchInBackground(
@@ -296,7 +393,8 @@ async function fetchMissingBatchInBackground(
   sessionId: string,
   pageUrl: string,
   pageOrigin: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  filterTrackers = true
 ): Promise<{ saved: number; failedSameOrigin: string[] }> {
   let cursor = 0;
   let saved = 0;
@@ -306,10 +404,11 @@ async function fetchMissingBatchInBackground(
     while (cursor < urls.length && !signal?.aborted) {
       const idx = cursor++;
       const targetUrl = urls[idx];
+      if (filterTrackers && isTrackerUrl(targetUrl, pageOrigin)) continue;
       if (await hasResource(sessionId, targetUrl)) continue;
-      const fetched = await fetchResourceInBackground(targetUrl, pageOrigin, signal);
+      const fetched = await fetchResourceInBackground(targetUrl, pageOrigin, signal, filterTrackers);
       if (fetched) {
-        if (await persistFetchedResource(sessionId, pageUrl, fetched)) {
+        if (await persistFetchedResource(sessionId, pageUrl, fetched, pageOrigin, filterTrackers)) {
           saved += 1;
           if (saved % 8 === 0) scheduleBroadcast();
         }
@@ -339,6 +438,7 @@ async function captureDomAndBackfill(
   const domSnapshot = await sendTabMessage<DomSnapshot>(tabId, { type: "CAPTURE_DOM" });
   const session = await getSession(sessionId);
   const pageUrl = session?.url || domSnapshot.url;
+  const filterTrackers = session?.filterTrackers !== false;
   const pageOrigin = (() => {
     try {
       return session?.origin || new URL(pageUrl).origin;
@@ -347,12 +447,23 @@ async function captureDomAndBackfill(
     }
   })();
 
+  if (session && domSnapshot.url) {
+    await upsertSessionPage(sessionId, {
+      url: domSnapshot.url,
+      title: domSnapshot.title,
+      renderedHtml: domSnapshot.renderedHtml,
+      adoptedStyles: domSnapshot.adoptedStyles,
+      removedSelectors: domSnapshot.removedSelectors
+    });
+  }
+
   const missingUrls: string[] = [];
   const seen = new Set<string>();
   for (const rawUrl of domSnapshot.discoveredUrls ?? []) {
     if (!shouldCaptureUrl(rawUrl)) continue;
     const normalized = normalizeUrl(rawUrl, domSnapshot.url);
     if (!normalized || seen.has(normalized)) continue;
+    if (filterTrackers && isTrackerUrl(normalized, pageOrigin)) continue;
     seen.add(normalized);
     if (!(await hasResource(sessionId, normalized))) {
       missingUrls.push(normalized);
@@ -367,7 +478,8 @@ async function captureDomAndBackfill(
       sessionId,
       pageUrl,
       pageOrigin,
-      signal
+      signal,
+      filterTrackers
     );
     recoveredCount += saved;
 
@@ -382,12 +494,18 @@ async function captureDomAndBackfill(
           if (!item.base64Body) continue;
           const body = base64ToUint8Array(item.base64Body);
           if (
-            await persistFetchedResource(sessionId, domSnapshot.url, {
-              url: item.url,
-              mimeType: item.mimeType,
-              status: item.status || 200,
-              body
-            })
+            await persistFetchedResource(
+              sessionId,
+              domSnapshot.url,
+              {
+                url: item.url,
+                mimeType: item.mimeType,
+                status: item.status || 200,
+                body
+              },
+              pageOrigin,
+              filterTrackers
+            )
           ) {
             recoveredCount += 1;
           }
@@ -411,6 +529,7 @@ async function captureDomAndBackfill(
         const cssText = decoder.decode(res.body);
         for (const subUrl of extractCssSubUrls(cssText, res.url)) {
           if (cssSubUrls.length >= MAX_CSS_SUB_URLS) break;
+          if (filterTrackers && isTrackerUrl(subUrl, pageOrigin)) continue;
           if (seenCss.has(subUrl)) continue;
           seenCss.add(subUrl);
           if (!(await hasResource(sessionId, subUrl))) {
@@ -424,7 +543,8 @@ async function captureDomAndBackfill(
           sessionId,
           pageUrl,
           pageOrigin,
-          signal
+          signal,
+          filterTrackers
         );
         recoveredCount += saved;
       }
@@ -449,9 +569,10 @@ async function captureDomAndBackfill(
         if (!isJson) continue;
         const jsonText = decoder.decode(res.body);
         const remaining = MAX_JSON_SUB_URLS - jsonSubUrls.length;
-        for (const subUrl of extractJsonAssetUrls(jsonText, res.url, remaining)) {
+        for (const subUrl of extractJsonAssetUrls(jsonText, res.url, remaining, pageOrigin)) {
           if (jsonSubUrls.length >= MAX_JSON_SUB_URLS) break;
           if (!shouldCaptureUrl(subUrl) || seenJson.has(subUrl)) continue;
+          if (filterTrackers && isTrackerUrl(subUrl, pageOrigin)) continue;
           seenJson.add(subUrl);
           if (!(await hasResource(sessionId, subUrl))) {
             jsonSubUrls.push(subUrl);
@@ -464,7 +585,8 @@ async function captureDomAndBackfill(
           sessionId,
           pageUrl,
           pageOrigin,
-          signal
+          signal,
+          filterTrackers
         );
         recoveredCount += saved;
       }
@@ -525,11 +647,18 @@ async function runAutoLoadOnTab(
       completedTiles = await completeTilePyramids({
         capturedUrls: resources.map((r) => r.url),
         hasUrl: (norm) => existingNormalized.has(norm),
-        fetchTile: (url, sig) => fetchResourceInBackground(url, session.origin, sig),
+        fetchTile: (url, sig) =>
+          fetchResourceInBackground(url, session.origin, sig, session.filterTrackers !== false),
         onTile: async (tile) => {
           const norm = normalizeUrl(tile.url, session.url);
           if (norm) existingNormalized.add(norm);
-          await persistFetchedResource(sessionId, session.url, tile);
+          await persistFetchedResource(
+            sessionId,
+            session.url,
+            tile,
+            session.origin,
+            session.filterTrackers !== false
+          );
           if (completedTiles % 10 === 0) scheduleBroadcast();
         },
         signal: controller.signal
@@ -557,7 +686,7 @@ async function runAutoLoadOnTab(
   }
 }
 
-async function createAndStartSession(tabId?: number): Promise<CaptureSession> {
+async function createAndStartSession(tabId?: number, filterTrackers = true): Promise<CaptureSession> {
   lastErrorMessage = undefined;
   const tab = tabId
     ? await ext.tabs.get(tabId)
@@ -575,6 +704,7 @@ async function createAndStartSession(tabId?: number): Promise<CaptureSession> {
   }
 
   const parsed = new URL(tab.url);
+  const entryNormalized = normalizeUrl(tab.url, tab.url) ?? tab.url;
   const sessionId = `session_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const session: CaptureSession = {
     sessionId,
@@ -584,35 +714,48 @@ async function createAndStartSession(tabId?: number): Promise<CaptureSession> {
     title: tab.title || parsed.hostname,
     startedAt: Date.now(),
     status: "recording",
-    engine
+    engine,
+    filterTrackers,
+    filteredCount: 0,
+    pages: [
+      {
+        url: tab.url,
+        normalizedUrl: entryNormalized,
+        title: tab.title || parsed.hostname,
+        capturedAt: Date.now(),
+        isEntry: true
+      }
+    ]
   };
 
+  filteredCounts.set(sessionId, 0);
   await saveSession(session);
   await setStoredSessionId(sessionId);
 
   await recorder.start(tab.id, sessionId, {
     sessionOrigin: parsed.origin,
+    filterTrackers,
+    onFiltered: () => {
+      const next = (filteredCounts.get(sessionId) ?? 0) + 1;
+      filteredCounts.set(sessionId, next);
+      if (next % 5 === 1) scheduleBroadcast();
+    },
     onResource: async (resource) => {
       await putResource(resource);
       scheduleBroadcast();
     },
     onDocumentHtml: (html, url) => {
-      void (async () => {
-        const current = await getSession(sessionId);
-        if (!current) return;
-        current.originalDocumentHtml = html;
-        if (url && shouldCaptureUrl(url)) {
-          current.url = url;
-          current.origin = new URL(url).origin;
-        }
-        await saveSession(current);
-      })();
+      void upsertSessionPage(sessionId, {
+        url,
+        originalHtml: html
+      });
     },
     onDetached: (reason) => {
       void (async () => {
         const current = await getSession(sessionId);
         if (!current) return;
         current.status = "idle";
+        current.filteredCount = filteredCounts.get(sessionId) ?? current.filteredCount ?? 0;
         await saveSession(current);
         lastErrorMessage =
           reason === "canceled_by_user"
@@ -626,6 +769,51 @@ async function createAndStartSession(tabId?: number): Promise<CaptureSession> {
   scheduleBroadcast();
   return session;
 }
+
+async function resolvePickerTabId(requestedTabId?: number): Promise<number> {
+  if (requestedTabId) return requestedTabId;
+  const sessionId = await getStoredSessionId();
+  if (sessionId) {
+    const session = await getSession(sessionId);
+    if (session?.tabId) {
+      const tab = await ext.tabs.get(session.tabId).catch(() => undefined);
+      if (tab?.id) return tab.id;
+    }
+  }
+  const activeTab = await getActiveTab();
+  if (!activeTab?.id) {
+    throw new Error("No active tab available for page cleaning.");
+  }
+  return activeTab.id;
+}
+
+// Track same-origin multi-page navigations and SPA pushState route changes while recording.
+ext?.tabs?.onUpdated?.addListener((tabId: number, changeInfo: chrome.tabs.TabChangeInfo, tab: chrome.tabs.Tab) => {
+  if (changeInfo.status !== "complete" && !changeInfo.url) return;
+  if (!recorder.isRecording(tabId)) return;
+  const navUrl = changeInfo.url || tab.url;
+  if (!navUrl || !shouldCaptureUrl(navUrl)) return;
+
+  const prevTimer = navDebounceTimers.get(tabId);
+  if (prevTimer) clearTimeout(prevTimer);
+  const timer = setTimeout(() => {
+    navDebounceTimers.delete(tabId);
+    void (async () => {
+      const sessionId = await getStoredSessionId();
+      if (!sessionId) return;
+      const session = await getSession(sessionId);
+      if (!session || session.tabId !== tabId || !recorder.isRecording(tabId)) return;
+      try {
+        if (new URL(navUrl).origin !== session.origin) return;
+      } catch {
+        return;
+      }
+      const controller = getSessionAbortController(sessionId);
+      await captureDomAndBackfill(tabId, sessionId, controller.signal).catch(() => undefined);
+    })();
+  }, 500);
+  navDebounceTimers.set(tabId, timer);
+});
 
 async function handleMessage(request: RuntimeRequest): Promise<RuntimeResponse> {
   try {
@@ -652,7 +840,7 @@ async function handleMessage(request: RuntimeRequest): Promise<RuntimeResponse> 
             code: "MISSING_HOST_PERMISSION"
           };
         }
-        const session = await createAndStartSession(request.tabId);
+        const session = await createAndStartSession(request.tabId, request.filterTrackers !== false);
         // Kick off non-blocking initial backfill so assets loaded before Start Recording are captured.
         const controller = getSessionAbortController(session.sessionId);
         const task = captureDomAndBackfill(session.tabId, session.sessionId, controller.signal)
@@ -691,7 +879,7 @@ async function handleMessage(request: RuntimeRequest): Promise<RuntimeResponse> 
             code: "MISSING_HOST_PERMISSION"
           };
         }
-        const session = await createAndStartSession(request.tabId);
+        const session = await createAndStartSession(request.tabId, request.filterTrackers !== false);
         session.status = "capturing";
         await saveSession(session);
         scheduleBroadcast();
@@ -782,12 +970,20 @@ async function handleMessage(request: RuntimeRequest): Promise<RuntimeResponse> 
           await pending;
         }
 
+        // Close picker overlay HUD cleanly before capturing final DOM while keeping removals intact.
+        try {
+          await sendTabMessage(targetTab.id, { type: "TOGGLE_ELEMENT_PICKER", active: false });
+        } catch {
+          // Best-effort cleanup if content script is not injected yet.
+        }
+
         const { domSnapshot, recoveredCount } = await captureDomAndBackfill(
           targetTab.id,
           session.sessionId
         );
         const latest = (await getSession(session.sessionId)) ?? session;
         latest.title = domSnapshot.title || latest.title;
+        latest.filteredCount = filteredCounts.get(session.sessionId) ?? latest.filteredCount ?? 0;
         latest.status = "idle";
         await saveSession(latest);
 
@@ -803,14 +999,66 @@ async function handleMessage(request: RuntimeRequest): Promise<RuntimeResponse> 
         return { ok: true, data: payload };
       }
 
+      case "TOGGLE_ELEMENT_PICKER": {
+        const tabId = await resolvePickerTabId(request.tabId);
+        await injectDomCapturer(tabId);
+        const state = await sendTabMessage<PickerState>(tabId, {
+          type: "TOGGLE_ELEMENT_PICKER",
+          active: request.active
+        });
+        broadcast({ type: "PICKER_UPDATE", payload: state });
+        return { ok: true, data: state };
+      }
+
+      case "UNDO_PICKED_ELEMENT": {
+        const tabId = await resolvePickerTabId(request.tabId);
+        await injectDomCapturer(tabId);
+        const state = await sendTabMessage<PickerState>(tabId, { type: "UNDO_PICKED_ELEMENT" });
+        broadcast({ type: "PICKER_UPDATE", payload: state });
+        return { ok: true, data: state };
+      }
+
+      case "RESTORE_PICKED_ELEMENTS": {
+        const tabId = await resolvePickerTabId(request.tabId);
+        await injectDomCapturer(tabId);
+        const state = await sendTabMessage<PickerState>(tabId, { type: "RESTORE_PICKED_ELEMENTS" });
+        broadcast({ type: "PICKER_UPDATE", payload: state });
+        return { ok: true, data: state };
+      }
+
+      case "GET_PICKER_STATE": {
+        try {
+          const tabId = await resolvePickerTabId(request.tabId);
+          const state = await sendTabMessage<PickerState>(tabId, { type: "GET_PICKER_STATE" });
+          return { ok: true, data: state ?? { active: false, removedCount: 0 } };
+        } catch {
+          return { ok: true, data: { active: false, removedCount: 0 } };
+        }
+      }
+
+      case "PICKER_STATE_CHANGED": {
+        const payload: PickerState = {
+          active: Boolean(request.active),
+          removedCount: Math.max(0, Number(request.removedCount) || 0)
+        };
+        broadcast({ type: "PICKER_UPDATE", payload });
+        return { ok: true, data: payload };
+      }
+
       case "CLEAR_SESSION": {
         const sessionId = await getStoredSessionId();
         if (sessionId) {
           sessionAbortControllers.get(sessionId)?.abort();
           sessionAbortControllers.delete(sessionId);
           pendingBackfills.delete(sessionId);
+          filteredCounts.delete(sessionId);
           const session = await getSession(sessionId);
           if (session) {
+            const navTimer = navDebounceTimers.get(session.tabId);
+            if (navTimer) {
+              clearTimeout(navTimer);
+              navDebounceTimers.delete(session.tabId);
+            }
             await abortAutoLoadOnTab(session.tabId);
             if (recorder.isRecording(session.tabId)) {
               await recorder.stop(session.tabId);

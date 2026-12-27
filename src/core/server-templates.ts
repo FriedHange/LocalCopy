@@ -11,6 +11,7 @@ fallback for extensionless navigation routes.
 from __future__ import annotations
 
 import http.server
+import json
 import mimetypes
 import os
 import posixpath
@@ -22,6 +23,15 @@ import webbrowser
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PORT = 8000
 MAX_PORT = 8100
+
+PAGE_MAP: dict[str, str] = {}
+try:
+    with open(os.path.join(ROOT_DIR, "capture-map.json"), "r", encoding="utf-8") as _f:
+        _meta = json.load(_f)
+        if isinstance(_meta.get("pageMap"), dict):
+            PAGE_MAP = {str(k): str(v) for k, v in _meta["pageMap"].items()}
+except Exception:
+    PAGE_MAP = {}
 
 EXTRA_MIME_TYPES = {
     ".js": "application/javascript; charset=utf-8",
@@ -65,17 +75,43 @@ class LocalCopyHandler(http.server.SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
-        clean_path = posixpath.normpath(urllib.parse.unquote(parsed.path)).lstrip("/")
+        raw_path = urllib.parse.unquote(parsed.path)
+        clean_path = posixpath.normpath(raw_path).lstrip("/")
         candidate = os.path.join(ROOT_DIR, clean_path) if clean_path else os.path.join(ROOT_DIR, "index.html")
         accept = self.headers.get("Accept", "")
         has_ext = "." in os.path.basename(clean_path)
 
-        # Serve index.html for extensionless SPA routes expecting HTML.
-        if not os.path.exists(candidate) and not has_ext and "text/html" in accept:
-            index_file = os.path.join(ROOT_DIR, "index.html")
-            if os.path.isfile(index_file):
-                self.path = "/index.html"
+        if not os.path.exists(candidate):
+            # Check multi-page route map before falling back to SPA index.html.
+            toggled = (
+                raw_path[:-1]
+                if len(raw_path) > 1 and raw_path.endswith("/")
+                else (raw_path + "/" if raw_path != "/" else raw_path)
+            )
+            with_query = f"{parsed.path}?{parsed.query}" if parsed.query else parsed.path
+            for key in (with_query, parsed.path, toggled):
+                mapped = PAGE_MAP.get(key)
+                if mapped:
+                    mapped_file = os.path.join(ROOT_DIR, mapped.lstrip("/"))
+                    if os.path.isfile(mapped_file):
+                        self.path = "/" + mapped.lstrip("/")
+                        super().do_GET()
+                        return
+
+            if not has_ext and "text/html" in accept:
+                index_file = os.path.join(ROOT_DIR, "index.html")
+                if os.path.isfile(index_file):
+                    self.path = "/index.html"
         super().do_GET()
+
+    def do_POST(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length > 0:
+                self.rfile.read(length)
+        except Exception:
+            pass
+        self.do_GET()
 
     def log_message(self, format: str, *args) -> None:
         sys.stdout.write(f"[LocalCopy] {self.address_string()} - {format % args}\\n")
@@ -195,14 +231,19 @@ export interface ReadmeMeta {
   blockExternalRequests: boolean;
   includeStorage: boolean;
   includeCustomEdits: boolean;
+  pageCount?: number;
 }
 
 export function generateReadmeLocal(meta: ReadmeMeta): string {
+  const pageLine =
+    meta.pageCount && meta.pageCount > 1
+      ? `- **Captured routes:** ${meta.pageCount} pages (\`index.html\` + \`pages/\`)\n`
+      : "";
   return `# ${meta.title} (LocalCopy Archive)
 
 - **Original URL:** ${meta.originalUrl}
 - **Captured at:** ${meta.capturedAt}
-
+${pageLine}
 ## Quick Start
 
 Always run this folder through the bundled local server instead of opening \`index.html\` via \`file://\` (browsers block ES modules, \`fetch()\`, and local JSON loading on \`file://\`).
@@ -216,7 +257,8 @@ The server binds to \`http://127.0.0.1:8000/\` (auto-incrementing if busy) and d
 ## Directory Layout
 
 - \`index.html\` — Rewritten entry document loading \`capture-map.js\` and \`local-bridge.js\` first
-- \`capture-map.js\` / \`capture-map.json\` — URL lookup table and runtime settings
+- \`pages/\` — Additional visited same-origin routes (when multi-page capture is used)
+- \`capture-map.js\` / \`capture-map.json\` — URL, POST/GraphQL request-body, and multi-page lookup tables plus runtime settings
 - \`local-bridge.js\` — Offline \`fetch\`, \`XMLHttpRequest\`, DOM asset interceptor, and outbound click guard
 - \`custom-edits.css\` / \`custom-edits.js\` — Blank files loaded last for safe user customization
 - \`css/\` — Rewritten stylesheets

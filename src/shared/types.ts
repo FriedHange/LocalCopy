@@ -14,6 +14,29 @@ export type AssetCategory =
   | "media"
   | "other";
 
+export interface CapturedPage {
+  url: string;
+  normalizedUrl: string;
+  title: string;
+  originalHtml?: string;
+  renderedHtml?: string;
+  adoptedStyles?: AdoptedStyleEntry[];
+  removedSelectors?: string[];
+  capturedAt: number;
+  isEntry?: boolean;
+}
+
+export interface IframeSnapshot {
+  url: string;
+  renderedHtml: string;
+  adoptedStyles: AdoptedStyleEntry[];
+}
+
+export interface PickerState {
+  active: boolean;
+  removedCount: number;
+}
+
 export interface CaptureSession {
   sessionId: string;
   tabId: number;
@@ -24,6 +47,9 @@ export interface CaptureSession {
   status: CaptureStatus;
   engine: CaptureEngine;
   originalDocumentHtml?: string;
+  filterTrackers?: boolean;
+  filteredCount?: number;
+  pages?: CapturedPage[];
 }
 
 export interface CapturedResource {
@@ -39,6 +65,7 @@ export interface CapturedResource {
   headers: Record<string, string>;
   timestamp: number;
   size: number;
+  requestBodyHash?: string;
 }
 
 export interface CaptureStats {
@@ -74,6 +101,7 @@ export interface ExportOptions {
   disableExternalLinks: boolean;
   includeCustomEdits: boolean;
   autoLoadLazy: boolean;
+  filterTrackers: boolean;
 }
 
 export const DEFAULT_EXPORT_OPTIONS: ExportOptions = {
@@ -82,7 +110,8 @@ export const DEFAULT_EXPORT_OPTIONS: ExportOptions = {
   blockExternalRequests: true,
   disableExternalLinks: true,
   includeCustomEdits: true,
-  autoLoadLazy: true
+  autoLoadLazy: true,
+  filterTrackers: true
 };
 
 export interface ContentAutoLoadResult {
@@ -110,6 +139,8 @@ export interface DomSnapshot {
   localStorage: Record<string, string>;
   sessionStorage: Record<string, string>;
   discoveredUrls: string[];
+  iframeSnapshots?: IframeSnapshot[];
+  removedSelectors?: string[];
 }
 
 export interface FetchedAssetPayload {
@@ -142,19 +173,28 @@ export interface PrepareExportPayload {
 export type RuntimeRequest =
   | { type: "GET_CAPABILITIES" }
   | { type: "GET_SESSION_STATE" }
-  | { type: "START_RECORDING"; tabId?: number }
+  | { type: "START_RECORDING"; tabId?: number; filterTrackers?: boolean }
   | { type: "STOP_RECORDING" }
-  | { type: "QUICK_SNAPSHOT"; tabId?: number; autoLoadLazy?: boolean }
+  | { type: "QUICK_SNAPSHOT"; tabId?: number; autoLoadLazy?: boolean; filterTrackers?: boolean }
   | { type: "AUTO_LOAD_LAZY"; tabId?: number }
   | { type: "ABORT_AUTO_LOAD" }
   | { type: "PREPARE_EXPORT" }
-  | { type: "CLEAR_SESSION" };
+  | { type: "CLEAR_SESSION" }
+  | { type: "TOGGLE_ELEMENT_PICKER"; active?: boolean; tabId?: number }
+  | { type: "UNDO_PICKED_ELEMENT"; tabId?: number }
+  | { type: "RESTORE_PICKED_ELEMENTS"; tabId?: number }
+  | { type: "GET_PICKER_STATE"; tabId?: number }
+  | { type: "PICKER_STATE_CHANGED"; active: boolean; removedCount: number };
 
 export type ContentRequest =
   | { type: "CAPTURE_DOM" }
   | { type: "FETCH_MISSING_ASSETS"; urls: string[] }
   | { type: "AUTO_LOAD_LAZY"; maxSteps?: number; stepDelayMs?: number; maxDurationMs?: number }
-  | { type: "ABORT_AUTO_LOAD" };
+  | { type: "ABORT_AUTO_LOAD" }
+  | { type: "TOGGLE_ELEMENT_PICKER"; active?: boolean }
+  | { type: "UNDO_PICKED_ELEMENT" }
+  | { type: "RESTORE_PICKED_ELEMENTS" }
+  | { type: "GET_PICKER_STATE" };
 
 export type RuntimeResponse<T = unknown> =
   | { ok: true; data: T }
@@ -162,4 +202,5 @@ export type RuntimeResponse<T = unknown> =
 
 export type PortMessage =
   | { type: "STATE_UPDATE"; payload: SessionStatePayload }
+  | { type: "PICKER_UPDATE"; payload: PickerState }
   | { type: "ERROR"; error: string };

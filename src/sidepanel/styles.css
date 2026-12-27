@@ -294,6 +294,32 @@ body {
   gap: var(--gap-xs);
 }
 
+.cleaner-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap-xs);
+  padding-bottom: var(--gap-xs);
+  border-bottom: 1px solid var(--border);
+}
+
+.cleaner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--gap-xs);
+}
+
+.cleaner-count {
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--info-text);
+}
+
+.cleaner-actions {
+  display: flex;
+  gap: var(--gap-xs);
+}
+
 .btn {
   appearance: none;
   display: inline-flex;
