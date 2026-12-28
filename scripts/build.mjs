@@ -72,12 +72,15 @@ function createManifest(target) {
   return {
     manifest_version: 3,
     name: "LocalCopy",
-    version: "1.0.0",
+    version,
     description: "Save live websites into clean, editable, self-contained local folders for offline viewing on localhost.",
     browser_specific_settings: {
       gecko: {
         id: "localcopy@localcopy.dev",
-        strict_min_version: "115.0"
+        strict_min_version: "140.0",
+        data_collection_permissions: {
+          required: ["none"]
+        }
       }
     },
     icons,
@@ -118,6 +121,18 @@ function createManifest(target) {
 
 function validateManifestFiles(outDir) {
   const manifest = JSON.parse(readFileSync(resolve(outDir, "manifest.json"), "utf8"));
+  if (manifest.version !== version) {
+    throw new Error(`Manifest validation failed in ${outDir}: version "${manifest.version}" !== "${version}"`);
+  }
+  const gecko = manifest.browser_specific_settings?.gecko;
+  if (gecko) {
+    const req = gecko.data_collection_permissions?.required;
+    if (!Array.isArray(req) || req.length === 0) {
+      throw new Error(
+        `Manifest validation failed in ${outDir}: missing browser_specific_settings.gecko.data_collection_permissions.required`
+      );
+    }
+  }
   const filesToCheck = new Set();
 
   for (const iconPath of Object.values(manifest.icons ?? {})) {

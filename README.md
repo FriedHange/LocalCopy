@@ -4,7 +4,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Chromium-MV3-0d7a77?style=flat-square" alt="Chromium MV3" />
-  <img src="https://img.shields.io/badge/Firefox-115%2B-0d7a77?style=flat-square" alt="Firefox 115+" />
+  <img src="https://img.shields.io/badge/Firefox-140%2B-0d7a77?style=flat-square" alt="Firefox 140+" />
   <img src="https://img.shields.io/badge/TypeScript-5.7-1e2d3a?style=flat-square&logo=typescript&logoColor=2bb3ad" alt="TypeScript 5.7" />
   <img src="https://img.shields.io/badge/Vite-6-1e2d3a?style=flat-square&logo=vite&logoColor=2bb3ad" alt="Vite 6" />
   <img src="https://img.shields.io/badge/Vitest-2-1e2d3a?style=flat-square&logo=vitest&logoColor=2bb3ad" alt="Vitest 2" />
@@ -31,7 +31,7 @@
 
 ## Features
 
-- **Dual-browser MV3 support**: Runs on Chrome, Edge, and Brave using the Chrome DevTools Protocol (`chrome.debugger`) and Side Panel API, and on Firefox 115+ using `webRequest.filterResponseData` and the Sidebar API.
+- **Dual-browser MV3 support**: Runs on Chrome, Edge, and Brave using the Chrome DevTools Protocol (`chrome.debugger`) and Side Panel API, and on Firefox 140+ using `webRequest.filterResponseData` and the Sidebar API.
 - **Quick Snapshot and Interactive Record**: Take a single-click snapshot of a page or record continuously while clicking, scrolling, panning, and zooming so dynamically loaded assets are saved.
 - **Multi-page / multi-route capture**: Records multiple visited same-origin pages and SPA route changes in one session, writes extra routes under `pages/`, and rewrites internal cross-links in both directions.
 - **Ad and tracker filtering during capture**: Skips known ad, consent/CMP, analytics, session-replay, and captcha hosts at record and backfill time to keep exports smaller and prevent noisy console errors. Same-origin requests are never filtered.
@@ -51,7 +51,7 @@
 ## Prerequisites
 
 - **Node.js 20+** and **npm** (to build the extension from source)
-- **Chrome / Edge / Brave** or **Firefox 115+**
+- **Chrome / Edge / Brave** or **Firefox 140+**
 - **Python 3** (recommended) or **Node.js (`npx`)** to run the exported local HTTP server
 
 ## Installation
@@ -61,7 +61,7 @@
 Download the latest release assets from [GitHub Releases](https://github.com/FriedHange/LocalCopy/releases/latest):
 
 - **Chrome / Edge / Brave**: Download `localcopy-chrome-v*.zip`, extract it, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
-- **Firefox (115+)**:
+- **Firefox (140+)**:
   - If the release includes `localcopy-firefox-signed-v*.xpi` (AMO-signed), open `about:addons`, click the gear icon -> **Install Add-on From File...**, and select the `.xpi` file for permanent installation.
   - Otherwise, load `localcopy-firefox-v*.xpi` temporarily via `about:debugging#/runtime/this-firefox` -> **Load Temporary Add-on...**.
 - Verify checksums against `SHA256SUMS.txt` if desired.
@@ -86,7 +86,7 @@ This creates two ready-to-load unpacked extension folders (`dist/chrome/` and `d
 3. Click **Load unpacked** and select the `dist/chrome` folder.
 4. Pin **LocalCopy** if desired, then click its toolbar icon to open the side panel.
 
-#### Firefox (115+)
+#### Firefox (140+)
 
 1. Open `about:debugging#/runtime/this-firefox`.
 2. Click **Load Temporary Add-on...** and select `dist/firefox/manifest.json`.

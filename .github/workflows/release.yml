@@ -58,7 +58,7 @@ jobs:
             dist/releases/*.xpi
             dist/releases/SHA256SUMS.txt
           body: |
-            Prebuilt LocalCopy extension archives for Chromium (Chrome/Edge/Brave) and Firefox 115+.
+            Prebuilt LocalCopy extension archives for Chromium (Chrome/Edge/Brave) and Firefox 140+.
 
             - **Chromium**: Download `localcopy-chrome-*.zip`, extract it, and load the folder in `chrome://extensions` with **Developer mode** enabled.
             - **Firefox**: ${{ steps.amo_sign.outputs.signed == 'true' && 'Install the AMO-signed `localcopy-firefox-signed-*.xpi` directly in Firefox (`about:addons` → gear icon → **Install Add-on From File...**).' || 'This build includes an unsigned `localcopy-firefox-*.xpi`. Load it temporarily via `about:debugging#/runtime/this-firefox` (or add `AMO_JWT_ISSUER` and `AMO_JWT_SECRET` repo secrets to enable automatic AMO signing).' }}
