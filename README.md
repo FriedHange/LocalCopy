@@ -65,7 +65,7 @@ Download the latest release assets from [GitHub Releases](https://github.com/Fri
 - **Firefox (142+, Desktop & Android)**:
   - If the release includes `localcopy-firefox-signed-v*.xpi` (AMO-signed), install it permanently on Desktop via `about:addons` -> gear icon -> **Install Add-on From File...**, or from AMO on Android.
   - Otherwise on Desktop, load `localcopy-firefox-v*.xpi` temporarily via `about:debugging#/runtime/this-firefox` -> **Load Temporary Add-on...**.
-  - On Firefox for Android, tap **Extensions -> LocalCopy** to open the control tab, tap **View Page** to switch back to the target page while recording or cleaning, and export via **Download ZIP** (extract and serve on a desktop machine to view offline).
+  - On Firefox for Android, tap **Extensions -> LocalCopy** to open the control tab, tap **View Page** to switch back to the target page while recording or cleaning, and export via **Download ZIP**. To view the exported archive on Android, extract it and serve over \`http://127.0.0.1:8000/\` (for example in Termux: \`pkg install python && python serve.py\`), not via \`file://\`.
 - Verify checksums against `SHA256SUMS.txt` if desired.
 
 ### Option 2: Build From Source
@@ -115,7 +115,7 @@ The `.github/workflows/release.yml` workflow triggers on version tags (`v*`). To
    - **Interactive Record**: Click **Start Recording**, interact with the page (scroll, open tabs/modals, pan/zoom), or click **Auto-Load Lazy Content** to automate loading. Click **Stop Recording** when finished.
    - **Quick Snapshot**: Click **Capture Snapshot** to grab the current page in one pass (runs Auto-Load automatically when enabled).
 4. Review the **Captured Assets** counters to verify HTML/CSS, scripts, images, JSON/data, and fonts/media were saved.
-5. Click **Export to Folder** (Chromium) or **Download ZIP** (Chromium and Firefox).
+5. Optionally edit the auto-generated **Output Name** (`<site>-<page>-<YYYY-MM-DD>`), then click **Export to Folder** (Chromium) or **Download ZIP** (Chromium and Firefox).
 
 ### Settings Reference
 

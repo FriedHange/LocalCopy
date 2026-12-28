@@ -26,8 +26,7 @@ import {
 import {
   buildUrlMap,
   normalizeUrl,
-  routeUrlToLocalPath,
-  sanitizePathSegment
+  routeUrlToLocalPath
 } from "./url-mapper";
 
 export interface AssembleExportParams {
@@ -35,6 +34,7 @@ export interface AssembleExportParams {
   resources: CapturedResource[];
   domSnapshot: DomSnapshot;
   options: ExportOptions;
+  customFolderName?: string;
 }
 
 export interface AssembledExport {
@@ -48,19 +48,116 @@ const ALREADY_COMPRESSED_EXTS = new Set([
   "png", "jpg", "jpeg", "webp", "avif", "gif", "woff2", "mp4", "mp3", "ogg", "wasm", "zip", "gz"
 ]);
 
-function buildFolderName(pageUrl: string, timestamp: number): string {
+const TWO_PART_TLDS = new Set([
+  "co.uk", "com.au", "org.uk", "co.jp", "com.br", "com.cn", "co.nz", "co.in", "com.sg"
+]);
+const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const TITLE_SEGMENT_SPLIT = /\s+(?:\||—|–|-|·|::)\s+/;
+
+function toSlug(value: string, maxLen: number): string {
+  const raw = value
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+  if (!raw) return "";
+  if (raw.length <= maxLen) return raw;
+  const cut = raw.slice(0, maxLen);
+  const lastDash = cut.lastIndexOf("-");
+  return (lastDash >= Math.floor(maxLen * 0.5) ? cut.slice(0, lastDash) : cut).replace(/-$/g, "");
+}
+
+export function sanitizeExportName(rawName: string): string {
+  const normalized = rawName
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, "-")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "");
+  if (!normalized) return "";
+  const trimmed = normalized.slice(0, 80).replace(/[-.]+$/g, "");
+  if (!trimmed) return "";
+  return WINDOWS_RESERVED_NAME.test(trimmed) ? `${trimmed}-site` : trimmed;
+}
+
+export function buildExportFolderName(
+  pageUrl: string,
+  pageTitle?: string,
+  timestamp = Date.now()
+): string {
   let host = "site";
+  let pathname = "";
   try {
-    host = new URL(pageUrl).hostname.replace(/^www\./i, "");
+    const parsed = new URL(pageUrl);
+    host = parsed.hostname.replace(/^www\./i, "");
+    pathname = parsed.pathname;
   } catch {
     host = "site";
   }
-  const safeHost = sanitizePathSegment(host).replace(/\./g, "-").slice(0, 40) || "site";
+
+  const fullHostSlug = toSlug(host, 40) || "site";
+  let siteSlug = fullHostSlug;
+  if (!/^\d+(\.\d+){3}$/.test(host) && host.includes(".")) {
+    const parts = host.split(".").filter(Boolean);
+    const lastTwo = parts.slice(-2).join(".").toLowerCase();
+    if (parts.length > 2 && TWO_PART_TLDS.has(lastTwo)) {
+      siteSlug = toSlug(parts.slice(0, -2).join("-"), 28) || fullHostSlug;
+    } else if (parts.length >= 2 && /^[a-z]{2,10}$/i.test(parts[parts.length - 1])) {
+      siteSlug = toSlug(parts.slice(0, -1).join("-"), 28) || fullHostSlug;
+    } else {
+      siteSlug = toSlug(host, 28) || fullHostSlug;
+    }
+  } else {
+    siteSlug = toSlug(host, 28) || "site";
+  }
+
+  let pageSlug = "";
+  if (pageTitle && pageTitle.trim()) {
+    const segments = pageTitle
+      .split(TITLE_SEGMENT_SPLIT)
+      .map((seg) => seg.trim())
+      .filter((seg) => {
+        const segSlug = toSlug(seg, 60);
+        return Boolean(segSlug) && segSlug !== siteSlug && segSlug !== fullHostSlug;
+      });
+    if (segments.length > 0) {
+      pageSlug = toSlug(segments.join(" "), 38);
+    }
+  }
+
+  if (!pageSlug || pageSlug === siteSlug) {
+    const cleanPath = decodeURIComponentSafe(pathname)
+      .replace(/\/index\.html?$/i, "")
+      .replace(/\.[a-z0-9]{1,8}$/i, "");
+    pageSlug = toSlug(cleanPath, 38);
+  }
+
   const d = new Date(timestamp);
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `saved-${safeHost}-${y}${m}${day}`;
+  const dateStr = [
+    d.getFullYear(),
+    String(d.getMonth() + 1).padStart(2, "0"),
+    String(d.getDate()).padStart(2, "0")
+  ].join("-");
+
+  let combined = `${siteSlug}-${dateStr}`;
+  if (pageSlug && pageSlug.startsWith(`${siteSlug}-`)) {
+    combined = `${pageSlug}-${dateStr}`;
+  } else if (pageSlug && pageSlug !== siteSlug) {
+    combined = `${siteSlug}-${pageSlug}-${dateStr}`;
+  }
+
+  return sanitizeExportName(combined) || `site-${dateStr}`;
+}
+
+function decodeURIComponentSafe(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
 
 function isCssResource(resource: CapturedResource, localPath: string): boolean {
@@ -342,8 +439,11 @@ export async function assembleExportFiles(params: AssembleExportParams): Promise
     totalBytes += bytes.byteLength;
   }
 
+  const cleanCustom = params.customFolderName ? sanitizeExportName(params.customFolderName) : "";
   return {
-    folderName: buildFolderName(pageUrl, session.startedAt || Date.now()),
+    folderName:
+      cleanCustom ||
+      buildExportFolderName(pageUrl, domSnapshot.title || session.title, session.startedAt || Date.now()),
     files,
     fileCount: files.size,
     totalBytes

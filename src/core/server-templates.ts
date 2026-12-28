@@ -250,6 +250,7 @@ Always run this folder through the bundled local server instead of opening \`ind
 
 - **Windows:** Double-click \`start-local.bat\`
 - **macOS / Linux:** Run \`chmod +x start-local.sh && ./start-local.sh\`
+- **Android (Termux):** Extract the ZIP, install Python (\`pkg install python\`), run \`python serve.py\`, then open \`http://127.0.0.1:8000/\` in Firefox or Chrome.
 - **Direct Python 3:** Run \`python3 serve.py\` (or \`python serve.py\`)
 
 The server binds to \`http://127.0.0.1:8000/\` (auto-incrementing if busy) and disables browser caching so edits appear immediately on reload.

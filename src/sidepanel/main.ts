@@ -1,5 +1,11 @@
 import { getResourcesBySession } from "../core/db";
-import { assembleExportFiles, exportToDirectory, exportToZip } from "../core/exporter";
+import {
+  assembleExportFiles,
+  buildExportFolderName,
+  exportToDirectory,
+  exportToZip,
+  sanitizeExportName
+} from "../core/exporter";
 import { ext, requestAllUrlsPermission } from "../shared/browser-api";
 import {
   DEFAULT_EXPORT_OPTIONS,
@@ -36,6 +42,8 @@ let capabilities: BrowserCapabilities | null = null;
 let busy = false;
 let autoLoading = false;
 let pickerState: PickerState = { active: false, removedCount: 0 };
+let exportNameEditedSessionId: string | null = null;
+let lastAutoNameKey = "";
 
 const el = <T extends HTMLElement>(id: string): T => {
   const node = document.getElementById(id);
@@ -93,6 +101,7 @@ const pickerCountEl = el<HTMLElement>("picker-count");
 const pickerUndoBtn = el<HTMLButtonElement>("picker-undo-btn");
 const pickerRestoreBtn = el<HTMLButtonElement>("picker-restore-btn");
 
+const exportNameInput = el<HTMLInputElement>("export-name-input");
 const exportFolderBtn = el<HTMLButtonElement>("export-folder-btn");
 const exportZipBtn = el<HTMLButtonElement>("export-zip-btn");
 const folderHint = el<HTMLElement>("folder-hint");
@@ -291,6 +300,23 @@ function renderSessionState(state: SessionStatePayload): void {
   autoLoadBtn.disabled = autoLoading ? false : busy || !recording;
   exportZipBtn.disabled = busy || !currentSession;
   exportFolderBtn.disabled = busy || !hasDirectoryPicker() || !currentSession;
+  if (!currentSession) {
+    exportNameEditedSessionId = null;
+    lastAutoNameKey = "";
+    exportNameInput.value = "";
+    exportNameInput.disabled = true;
+  } else {
+    exportNameInput.disabled = busy;
+    const autoKey = `${currentSession.sessionId}|${currentSession.url}|${currentSession.title}`;
+    if (exportNameEditedSessionId !== currentSession.sessionId && autoKey !== lastAutoNameKey) {
+      lastAutoNameKey = autoKey;
+      exportNameInput.value = buildExportFolderName(
+        currentSession.url,
+        currentSession.title,
+        currentSession.startedAt
+      );
+    }
+  }
   renderTargetTab();
 
   if (state.lastError) {
@@ -333,7 +359,8 @@ async function runExport(target: "folder" | "zip"): Promise<void> {
       session,
       resources,
       domSnapshot,
-      options: exportOptions
+      options: exportOptions,
+      customFolderName: sanitizeExportName(exportNameInput.value) || undefined
     });
 
     if (target === "folder") {
@@ -629,6 +656,10 @@ function bindEvents(): void {
     } else {
       setFeedback(res.error, true);
     }
+  });
+
+  exportNameInput.addEventListener("input", () => {
+    exportNameEditedSessionId = currentSession?.sessionId ?? "__manual__";
   });
 
   exportFolderBtn.addEventListener("click", () => void runExport("folder"));

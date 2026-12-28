@@ -1,6 +1,11 @@
 import { unzipSync, zipSync } from "fflate";
 import { describe, expect, it, vi } from "vitest";
-import { assembleExportFiles, buildZipArchive } from "../src/core/exporter";
+import {
+  assembleExportFiles,
+  buildExportFolderName,
+  buildZipArchive,
+  sanitizeExportName
+} from "../src/core/exporter";
 import { buildRequestKey, hashRequestBodySync } from "../src/core/request-key";
 import { DEFAULT_EXPORT_OPTIONS, type CaptureSession, type CapturedResource, type DomSnapshot } from "../src/shared/types";
 
@@ -15,7 +20,7 @@ describe("exporter", () => {
       url: "https://map.example.com/",
       origin: "https://map.example.com",
       title: "Test Map",
-      startedAt: Date.UTC(2026, 11, 26),
+      startedAt: new Date(2026, 11, 26, 12, 0, 0).getTime(),
       status: "idle",
       engine: "cdp",
       originalDocumentHtml:
@@ -70,7 +75,7 @@ describe("exporter", () => {
       options: { ...DEFAULT_EXPORT_OPTIONS }
     });
 
-    expect(assembled.folderName).toBe("saved-map-example-com-20261226");
+    expect(assembled.folderName).toBe("map-example-test-map-2026-12-26");
     expect(assembled.files.has("index.html")).toBe(true);
     expect(assembled.files.has("local-bridge.js")).toBe(true);
     expect(assembled.files.has("capture-map.js")).toBe(true);
@@ -307,5 +312,55 @@ describe("exporter", () => {
       revokeSpy.mockRestore();
       clickSpy.mockRestore();
     }
+  });
+
+  it("builds descriptive export folder names, sanitizes reserved names, and honors customFolderName", async () => {
+    const ts = new Date(2026, 11, 26, 12, 0, 0).getTime();
+
+    expect(
+      buildExportFolderName("https://mapgenie.io/hollow-knight/maps/hallownest", "Hollow Knight Map | MapGenie", ts)
+    ).toBe("mapgenie-hollow-knight-map-2026-12-26");
+
+    expect(
+      buildExportFolderName("https://mapgenie.io/hollow-knight/maps/hallownest", "MapGenie", ts)
+    ).toBe("mapgenie-hollow-knight-maps-hallownest-2026-12-26");
+
+    expect(buildExportFolderName("https://example.com/", "Example Domain", ts)).toBe(
+      "example-domain-2026-12-26"
+    );
+
+    expect(sanitizeExportName("CON")).toBe("CON-site");
+    expect(sanitizeExportName("  My: Bad/Name*?  ")).toBe("My-Bad-Name");
+
+    const session: CaptureSession = {
+      sessionId: "s-custom",
+      tabId: 1,
+      url: "https://example.com/",
+      origin: "https://example.com",
+      title: "Example Domain",
+      startedAt: ts,
+      status: "idle",
+      engine: "cdp",
+      originalDocumentHtml: "<!doctype html><html><body>Hi</body></html>"
+    };
+    const domSnapshot: DomSnapshot = {
+      url: session.url,
+      title: session.title,
+      renderedHtml: session.originalDocumentHtml!,
+      adoptedStyles: [],
+      localStorage: {},
+      sessionStorage: {},
+      discoveredUrls: []
+    };
+    const assembled = await assembleExportFiles({
+      session,
+      resources: [],
+      domSnapshot,
+      options: { ...DEFAULT_EXPORT_OPTIONS },
+      customFolderName: "My Custom: Archive?"
+    });
+    expect(assembled.folderName).toBe("My-Custom-Archive");
+    const readme = Buffer.from(assembled.files.get("README-LOCAL.md")!).toString("utf8");
+    expect(readme).toContain("Android (Termux)");
   });
 });

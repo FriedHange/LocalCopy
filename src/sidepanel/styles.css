@@ -451,9 +451,36 @@ body {
   }
 }
 
+.text-input {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-muted);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.82rem;
+}
+
+.text-input:focus,
+.text-input:focus-visible {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.text-input:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
 @media (pointer: coarse) {
   .btn,
   .seg-btn {
+    min-height: 44px;
+  }
+
+  .text-input {
+    font-size: 16px;
     min-height: 44px;
   }
 
