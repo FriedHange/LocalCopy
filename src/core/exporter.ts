@@ -492,20 +492,33 @@ export async function exportToZip(
   const filename = `${folderName}.zip`;
 
   onProgress?.(files.size, files.size, "Starting download...");
+  const triggerAnchorDownload = (): void => {
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+
   try {
     if (ext?.downloads?.download) {
-      await ext.downloads.download({
-        url: blobUrl,
-        filename,
-        saveAs: true
-      });
+      try {
+        await ext.downloads.download({
+          url: blobUrl,
+          filename,
+          saveAs: true
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/cancel/i.test(msg)) {
+          throw err;
+        }
+        // Firefox for Android does not support downloads.download / saveAs reliably; fall back to anchor download.
+        triggerAnchorDownload();
+      }
     } else {
-      const a = document.createElement("a");
-      a.href = blobUrl;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
+      triggerAnchorDownload();
     }
   } finally {
     setTimeout(() => URL.revokeObjectURL(blobUrl), 300_000);

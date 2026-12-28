@@ -15,8 +15,10 @@ import {
   detectBrowserEngine,
   ext,
   getActiveTab,
+  getMostRecentCapturableTab,
   getSessionStorageArea,
   hasAllUrlsPermission,
+  isAndroidPlatform,
   isFirefox
 } from "../shared/browser-api";
 import {
@@ -34,7 +36,8 @@ import {
   type PrepareExportPayload,
   type RuntimeRequest,
   type RuntimeResponse,
-  type SessionStatePayload
+  type SessionStatePayload,
+  type TargetTabInfo
 } from "../shared/types";
 import { CdpRecorder } from "./cdp-recorder";
 import { FirefoxRecorder } from "./firefox-recorder";
@@ -47,6 +50,7 @@ import {
 } from "./recorder-types";
 
 const ACTIVE_SESSION_KEY = "localcopy_active_session_id";
+const TARGET_TAB_KEY = "localcopy_target_tab_id";
 const PANEL_PORT_NAME = "localcopy-panel";
 const BACKFILL_CONCURRENCY = 8;
 const BACKFILL_TIMEOUT_MS = 8000;
@@ -65,8 +69,95 @@ const autoLoadControllers = new Map<number, AbortController>();
 const filteredCounts = new Map<string, number>();
 const navDebounceTimers = new Map<number, ReturnType<typeof setTimeout>>();
 let activeSessionId: string | null = null;
+let controlTargetTabId: number | null = null;
 let broadcastTimer: ReturnType<typeof setTimeout> | null = null;
 let lastErrorMessage: string | undefined;
+
+async function getStoredTargetTabId(): Promise<number | null> {
+  if (typeof controlTargetTabId === "number") return controlTargetTabId;
+  const area = await getSessionStorageArea();
+  if (!area?.get) return null;
+  const result = await area.get(TARGET_TAB_KEY);
+  const raw = result?.[TARGET_TAB_KEY];
+  controlTargetTabId = typeof raw === "number" ? raw : null;
+  return controlTargetTabId;
+}
+
+async function setStoredTargetTabId(tabId: number | null): Promise<void> {
+  controlTargetTabId = tabId;
+  const area = await getSessionStorageArea();
+  if (!area) return;
+  if (typeof tabId === "number") {
+    await area.set({ [TARGET_TAB_KEY]: tabId });
+  } else {
+    await area.remove(TARGET_TAB_KEY);
+  }
+}
+
+async function resolveCapturableTab(requestedTabId?: number): Promise<chrome.tabs.Tab | undefined> {
+  if (requestedTabId) {
+    const requested = await ext?.tabs?.get?.(requestedTabId).catch(() => undefined);
+    if (requested?.id && requested.url && shouldCaptureUrl(requested.url)) {
+      return requested;
+    }
+  }
+  const active = await getActiveTab();
+  if (active?.id && active.url && shouldCaptureUrl(active.url)) {
+    return active;
+  }
+  const storedId = await getStoredTargetTabId();
+  if (storedId) {
+    const stored = await ext?.tabs?.get?.(storedId).catch(() => undefined);
+    if (stored?.id && stored.url && shouldCaptureUrl(stored.url)) {
+      return stored;
+    }
+  }
+  return getMostRecentCapturableTab(shouldCaptureUrl);
+}
+
+async function getTargetTabInfo(requestedTabId?: number): Promise<TargetTabInfo | null> {
+  const tab = await resolveCapturableTab(requestedTabId);
+  if (!tab?.id || !tab.url) return null;
+  return {
+    tabId: tab.id,
+    url: tab.url,
+    title: tab.title || tab.url
+  };
+}
+
+async function openControlTab(sourceTab?: chrome.tabs.Tab): Promise<void> {
+  const baseUrl: string = ext?.runtime?.getURL?.("sidepanel/index.html") ?? "";
+  let targetTabId: number | null = await getStoredTargetTabId();
+  if (
+    sourceTab?.id &&
+    sourceTab.url &&
+    (!baseUrl || !sourceTab.url.startsWith(baseUrl)) &&
+    shouldCaptureUrl(sourceTab.url)
+  ) {
+    targetTabId = sourceTab.id;
+    await setStoredTargetTabId(sourceTab.id);
+    broadcast({
+      type: "TARGET_TAB_UPDATE",
+      payload: {
+        tabId: sourceTab.id,
+        url: sourceTab.url,
+        title: sourceTab.title || sourceTab.url
+      }
+    });
+  }
+  const allTabs: chrome.tabs.Tab[] = (await ext?.tabs?.query?.({})) ?? [];
+  const existing = baseUrl
+    ? allTabs.find((t) => Boolean(t.id && t.url && t.url.startsWith(baseUrl)))
+    : undefined;
+  if (existing?.id) {
+    if (sourceTab?.id !== existing.id) {
+      await ext.tabs.update(existing.id, { active: true });
+    }
+    return;
+  }
+  const query = targetTabId ? `?mode=tab&targetTabId=${targetTabId}` : "?mode=tab";
+  await ext.tabs.create({ url: `${baseUrl}${query}` });
+}
 
 function configureActionBehavior(): void {
   if (ext?.sidePanel?.setPanelBehavior) {
@@ -77,6 +168,11 @@ function configureActionBehavior(): void {
     // Firefox requires sidebarAction.toggle() synchronously in the user gesture handler.
     ext.action.onClicked.addListener(() => {
       ext.sidebarAction.toggle();
+    });
+  } else if (ext?.action?.onClicked) {
+    // Firefox for Android lacks sidebars; open or focus the extension control tab.
+    ext.action.onClicked.addListener((tab: chrome.tabs.Tab) => {
+      void openControlTab(tab);
     });
   }
 }
@@ -156,6 +252,25 @@ ext?.runtime?.onConnect?.addListener((port: chrome.runtime.Port) => {
   port.onDisconnect.addListener(() => {
     panelPorts.delete(port);
   });
+});
+
+ext?.tabs?.onActivated?.addListener((activeInfo: { tabId: number }) => {
+  void (async () => {
+    const tab = await ext?.tabs?.get?.(activeInfo.tabId).catch(() => undefined);
+    const baseUrl: string = ext?.runtime?.getURL?.("sidepanel/index.html") ?? "";
+    if (!tab?.id || !tab.url || (baseUrl && tab.url.startsWith(baseUrl)) || !shouldCaptureUrl(tab.url)) {
+      return;
+    }
+    await setStoredTargetTabId(tab.id);
+    broadcast({
+      type: "TARGET_TAB_UPDATE",
+      payload: {
+        tabId: tab.id,
+        url: tab.url,
+        title: tab.title || tab.url
+      }
+    });
+  })();
 });
 
 async function injectDomCapturer(tabId: number): Promise<void> {
@@ -688,9 +803,7 @@ async function runAutoLoadOnTab(
 
 async function createAndStartSession(tabId?: number, filterTrackers = true): Promise<CaptureSession> {
   lastErrorMessage = undefined;
-  const tab = tabId
-    ? await ext.tabs.get(tabId)
-    : await getActiveTab();
+  const tab = await resolveCapturableTab(tabId);
   if (!tab?.id || !tab.url || !shouldCaptureUrl(tab.url)) {
     throw new Error("Open an http:// or https:// web page before recording.");
   }
@@ -780,11 +893,11 @@ async function resolvePickerTabId(requestedTabId?: number): Promise<number> {
       if (tab?.id) return tab.id;
     }
   }
-  const activeTab = await getActiveTab();
-  if (!activeTab?.id) {
-    throw new Error("No active tab available for page cleaning.");
+  const targetTab = await resolveCapturableTab();
+  if (!targetTab?.id) {
+    throw new Error("No web page tab available for page cleaning.");
   }
-  return activeTab.id;
+  return targetTab.id;
 }
 
 // Track same-origin multi-page navigations and SPA pushState route changes while recording.
@@ -819,13 +932,46 @@ async function handleMessage(request: RuntimeRequest): Promise<RuntimeResponse> 
   try {
     switch (request.type) {
       case "GET_CAPABILITIES": {
+        const android = await isAndroidPlatform();
+        const uiMode: BrowserCapabilities["uiMode"] = ext?.sidePanel?.setPanelBehavior
+          ? "sidepanel"
+          : ext?.sidebarAction?.toggle
+            ? "sidebar"
+            : "tab";
         const capabilities: BrowserCapabilities = {
           browser: isFirefox() ? "firefox" : "chromium",
           engine,
           hasDirectoryPicker: false, // Evaluated directly inside side panel window.
-          hasAllUrlsPermission: await hasAllUrlsPermission()
+          hasAllUrlsPermission: await hasAllUrlsPermission(),
+          isAndroid: android,
+          uiMode
         };
         return { ok: true, data: capabilities };
+      }
+
+      case "GET_TARGET_TAB": {
+        return { ok: true, data: await getTargetTabInfo() };
+      }
+
+      case "SWITCH_TO_TARGET_TAB": {
+        let tabId = request.tabId;
+        if (!tabId) {
+          const sessionId = await getStoredSessionId();
+          if (sessionId) {
+            const session = await getSession(sessionId);
+            if (session?.tabId) tabId = session.tabId;
+          }
+        }
+        const target = await resolveCapturableTab(tabId);
+        if (!target?.id) {
+          return {
+            ok: false,
+            error: "No http:// or https:// tab is open.",
+            code: "NO_ACTIVE_TAB"
+          };
+        }
+        await ext.tabs.update(target.id, { active: true });
+        return { ok: true, data: { tabId: target.id } };
       }
 
       case "GET_SESSION_STATE": {
@@ -954,7 +1100,7 @@ async function handleMessage(request: RuntimeRequest): Promise<RuntimeResponse> 
         await saveSession(session);
         scheduleBroadcast();
 
-        const targetTab = (await ext.tabs.get(session.tabId).catch(() => undefined)) ?? (await getActiveTab());
+        const targetTab = (await ext.tabs.get(session.tabId).catch(() => undefined)) ?? (await resolveCapturableTab());
         if (!targetTab?.id) {
           session.status = "idle";
           await saveSession(session);

@@ -18,6 +18,18 @@ export function isFirefox(): boolean {
   );
 }
 
+export async function isAndroidPlatform(): Promise<boolean> {
+  try {
+    const info = await ext?.runtime?.getPlatformInfo?.();
+    if (info && typeof info.os === "string") {
+      return info.os === "android";
+    }
+  } catch {
+    // Fall through to capability check.
+  }
+  return isFirefox() && typeof ext?.sidebarAction?.toggle !== "function";
+}
+
 export async function hasAllUrlsPermission(): Promise<boolean> {
   if (!ext?.permissions?.contains) {
     return true;
@@ -47,6 +59,28 @@ export async function getActiveTab(): Promise<chrome.tabs.Tab | undefined> {
     currentWindow: true
   });
   return tabs[0];
+}
+
+export async function getMostRecentCapturableTab(
+  predicate: (url: string) => boolean
+): Promise<chrome.tabs.Tab | undefined> {
+  if (!ext?.tabs?.query) return undefined;
+  let tabs: chrome.tabs.Tab[] = [];
+  try {
+    tabs = (await ext.tabs.query({ currentWindow: true })) ?? [];
+  } catch {
+    tabs = (await ext.tabs.query({})) ?? [];
+  }
+  const candidates = tabs.filter(
+    (tab): tab is chrome.tabs.Tab & { id: number; url: string } =>
+      Boolean(tab?.id && tab.url && predicate(tab.url))
+  );
+  candidates.sort((a, b) => {
+    const la = (a as chrome.tabs.Tab & { lastAccessed?: number }).lastAccessed ?? 0;
+    const lb = (b as chrome.tabs.Tab & { lastAccessed?: number }).lastAccessed ?? 0;
+    return lb - la;
+  });
+  return candidates[0];
 }
 
 export async function getSessionStorageArea(): Promise<any> {

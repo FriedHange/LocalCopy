@@ -3,6 +3,7 @@ import type { PickerState } from "../shared/types";
 
 const HOST_ID = "__localcopy_picker_host__";
 const MAX_SELECTOR_DEPTH = 5;
+const TOUCH_MOVE_THRESHOLD_PX = 10;
 
 interface RemovedRecord {
   node: Element;
@@ -14,12 +15,18 @@ interface RemovedRecord {
 let pickerActive = false;
 let hoveredEl: Element | null = null;
 let childHistory: Element[] = [];
+let lastPointerType = "mouse";
+let touchStartX = 0;
+let touchStartY = 0;
+let touchMoved = false;
 const removedStack: RemovedRecord[] = [];
 
 let hostEl: HTMLElement | null = null;
 let highlightEl: HTMLDivElement | null = null;
 let tooltipEl: HTMLDivElement | null = null;
 let countEl: HTMLSpanElement | null = null;
+let parentBtnEl: HTMLButtonElement | null = null;
+let removeBtnEl: HTMLButtonElement | null = null;
 let undoBtnEl: HTMLButtonElement | null = null;
 let restoreBtnEl: HTMLButtonElement | null = null;
 
@@ -147,6 +154,14 @@ function updateHudState(): void {
   if (countEl) {
     countEl.textContent = `${removedStack.length} removed`;
   }
+  const hasSelection = Boolean(hoveredEl && !isInternalOrRoot(hoveredEl));
+  const hasParent = Boolean(hoveredEl?.parentElement && !isInternalOrRoot(hoveredEl.parentElement));
+  if (parentBtnEl) {
+    parentBtnEl.disabled = !hasParent;
+  }
+  if (removeBtnEl) {
+    removeBtnEl.disabled = !hasSelection;
+  }
   if (undoBtnEl) {
     undoBtnEl.disabled = removedStack.length === 0;
   }
@@ -161,12 +176,14 @@ function updateHighlight(el: Element | null): void {
   if (!el || isInternalOrRoot(el)) {
     highlightEl.style.display = "none";
     tooltipEl.style.display = "none";
+    updateHudState();
     return;
   }
   const rect = el.getBoundingClientRect();
   if (rect.width <= 0 && rect.height <= 0) {
     highlightEl.style.display = "none";
     tooltipEl.style.display = "none";
+    updateHudState();
     return;
   }
   highlightEl.style.display = "block";
@@ -178,8 +195,10 @@ function updateHighlight(el: Element | null): void {
   tooltipEl.textContent = getLabelForElement(el);
   tooltipEl.style.display = "block";
   const topPos = rect.top > 28 ? rect.top - 26 : Math.min(window.innerHeight - 26, rect.bottom + 4);
-  tooltipEl.style.left = `${Math.max(6, Math.min(window.innerWidth - 220, rect.left))}px`;
+  const maxLeft = Math.max(8, window.innerWidth - 220);
+  tooltipEl.style.left = `${Math.max(8, Math.min(maxLeft, rect.left))}px`;
   tooltipEl.style.top = `${Math.max(6, topPos)}px`;
+  updateHudState();
 }
 
 function removeElementNode(el: Element): void {
@@ -197,21 +216,15 @@ function removeElementNode(el: Element): void {
   notifyStateChanged();
 }
 
-function makeButton(label: string, onClick: () => void, isPrimary = false): HTMLButtonElement {
+function makeButton(
+  label: string,
+  onClick: () => void,
+  variant: "default" | "primary" | "danger" = "default"
+): HTMLButtonElement {
   const btn = document.createElement("button");
   btn.type = "button";
   btn.textContent = label;
-  btn.style.cssText = [
-    "appearance:none",
-    "border:1px solid " + (isPrimary ? "#2bb3ad" : "rgba(255,255,255,0.2)"),
-    "background:" + (isPrimary ? "#0d7a77" : "rgba(255,255,255,0.08)"),
-    "color:#f2f6fa",
-    "font:600 12px/1 system-ui,-apple-system,sans-serif",
-    "padding:6px 10px",
-    "border-radius:6px",
-    "cursor:pointer",
-    "white-space:nowrap"
-  ].join(";");
+  btn.className = variant === "default" ? "lc-btn" : `lc-btn lc-btn-${variant}`;
   btn.addEventListener("click", (e) => {
     e.preventDefault();
     e.stopPropagation();
@@ -235,6 +248,16 @@ function mountOverlay(): void {
       ? hostEl.attachShadow({ mode: "closed" })
       : hostEl;
 
+  const styleEl = document.createElement("style");
+  styleEl.textContent = [
+    ".lc-hud{position:fixed;top:calc(10px + env(safe-area-inset-top,0px));right:10px;left:10px;width:fit-content;max-width:calc(100vw - 20px);margin-left:auto;z-index:2147483647;pointer-events:auto;display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:6px;padding:8px 10px;border-radius:10px;background:#0f171e;color:#e6eef4;border:1px solid #2c4050;font:500 12px/1 system-ui,-apple-system,sans-serif;box-shadow:0 10px 28px rgba(0,0,0,0.45);}",
+    ".lc-btn{appearance:none;border:1px solid rgba(255,255,255,0.2);background:rgba(255,255,255,0.08);color:#f2f6fa;font:600 12px/1 system-ui,-apple-system,sans-serif;padding:6px 10px;border-radius:6px;cursor:pointer;white-space:nowrap;touch-action:manipulation;user-select:none;-webkit-user-select:none;}",
+    ".lc-btn:disabled{opacity:0.45;cursor:not-allowed;}",
+    ".lc-btn-primary{border-color:#2bb3ad;background:#0d7a77;}",
+    ".lc-btn-danger{border-color:#f07474;background:#d14343;}",
+    "@media (pointer:coarse){.lc-btn{min-height:36px;padding:8px 12px;}}"
+  ].join("");
+
   highlightEl = document.createElement("div");
   highlightEl.style.cssText = [
     "position:fixed",
@@ -253,6 +276,9 @@ function mountOverlay(): void {
     "pointer-events:none",
     "display:none",
     "z-index:2147483646",
+    "max-width:calc(100vw - 16px)",
+    "overflow:hidden",
+    "text-overflow:ellipsis",
     "padding:3px 7px",
     "border-radius:4px",
     "background:#0f171e",
@@ -264,23 +290,7 @@ function mountOverlay(): void {
   ].join(";");
 
   const hud = document.createElement("div");
-  hud.style.cssText = [
-    "position:fixed",
-    "top:14px",
-    "right:14px",
-    "z-index:2147483647",
-    "pointer-events:auto",
-    "display:flex",
-    "align-items:center",
-    "gap:8px",
-    "padding:8px 10px",
-    "border-radius:10px",
-    "background:#0f171e",
-    "color:#e6eef4",
-    "border:1px solid #2c4050",
-    "font:500 12px/1 system-ui,-apple-system,sans-serif",
-    "box-shadow:0 10px 28px rgba(0,0,0,0.45)"
-  ].join(";");
+  hud.className = "lc-hud";
 
   const iconSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   iconSvg.setAttribute("viewBox", "0 0 24 24");
@@ -320,8 +330,16 @@ function mountOverlay(): void {
   countEl = document.createElement("span");
   countEl.style.cssText = "color:#9ce0dd;font-weight:600;padding-right:4px;white-space:nowrap;";
 
-  const parentBtn = makeButton("Parent", () => selectParent());
-  parentBtn.title = "Select parent element (Arrow Up)";
+  parentBtnEl = makeButton("Parent", () => selectParent());
+  parentBtnEl.title = "Select parent element (Arrow Up)";
+  removeBtnEl = makeButton(
+    "Remove",
+    () => {
+      if (hoveredEl) removeElementNode(hoveredEl);
+    },
+    "danger"
+  );
+  removeBtnEl.title = "Remove selected element";
   undoBtnEl = makeButton("Undo", () => {
     undoPickedElement();
   });
@@ -333,11 +351,12 @@ function mountOverlay(): void {
     () => {
       toggleElementPicker(false);
     },
-    true
+    "primary"
   );
   doneBtn.title = "Finish cleaning (Escape)";
 
-  hud.append(iconSvg, countEl, parentBtn, undoBtnEl, restoreBtnEl, doneBtn);
+  hud.append(iconSvg, countEl, parentBtnEl, removeBtnEl, undoBtnEl, restoreBtnEl, doneBtn);
+  container.appendChild(styleEl);
   container.appendChild(highlightEl);
   container.appendChild(tooltipEl);
   container.appendChild(hud);
@@ -353,10 +372,14 @@ function unmountOverlay(): void {
   highlightEl = null;
   tooltipEl = null;
   countEl = null;
+  parentBtnEl = null;
+  removeBtnEl = null;
   undoBtnEl = null;
   restoreBtnEl = null;
   hoveredEl = null;
   childHistory = [];
+  lastPointerType = "mouse";
+  touchMoved = false;
 }
 
 function selectParent(): void {
@@ -374,8 +397,29 @@ function selectChild(): void {
   }
 }
 
-function onMouseMove(e: MouseEvent): void {
+function onPointerDown(e: PointerEvent): void {
   if (!pickerActive) return;
+  const eventTarget = e.target as Element | null;
+  if (eventTarget && (eventTarget.id === HOST_ID || eventTarget.closest?.(`[data-localcopy-internal="true"]`))) {
+    return;
+  }
+  lastPointerType = typeof e.pointerType === "string" && e.pointerType ? e.pointerType : "mouse";
+  if (lastPointerType !== "mouse") {
+    touchStartX = e.clientX;
+    touchStartY = e.clientY;
+    touchMoved = false;
+  }
+}
+
+function onPointerMove(e: PointerEvent): void {
+  if (!pickerActive || lastPointerType === "mouse" || e.pointerType === "mouse") return;
+  if (Math.hypot(e.clientX - touchStartX, e.clientY - touchStartY) > TOUCH_MOVE_THRESHOLD_PX) {
+    touchMoved = true;
+  }
+}
+
+function onMouseMove(e: MouseEvent): void {
+  if (!pickerActive || lastPointerType !== "mouse") return;
   const target =
     typeof document.elementFromPoint === "function"
       ? document.elementFromPoint(e.clientX, e.clientY)
@@ -391,6 +435,29 @@ function onClick(e: MouseEvent): void {
   if (!pickerActive) return;
   const eventTarget = e.target as Element | null;
   if (eventTarget && (eventTarget.id === HOST_ID || eventTarget.closest?.(`[data-localcopy-internal="true"]`))) {
+    return;
+  }
+  if (lastPointerType !== "mouse") {
+    if (touchMoved) {
+      touchMoved = false;
+      return;
+    }
+    const tapped =
+      (typeof document.elementFromPoint === "function"
+        ? document.elementFromPoint(e.clientX, e.clientY)
+        : null) ?? eventTarget;
+    if (!tapped || isInternalOrRoot(tapped)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (typeof e.stopImmediatePropagation === "function") {
+      e.stopImmediatePropagation();
+    }
+    if (!hoveredEl || (hoveredEl !== tapped && !hoveredEl.contains(tapped))) {
+      childHistory = [];
+      updateHighlight(tapped);
+      return;
+    }
+    removeElementNode(hoveredEl);
     return;
   }
   const target =
@@ -447,12 +514,16 @@ export function toggleElementPicker(active?: boolean): PickerState {
   pickerActive = next;
   if (pickerActive) {
     mountOverlay();
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("pointermove", onPointerMove, true);
     document.addEventListener("mousemove", onMouseMove, true);
     document.addEventListener("click", onClick, true);
     document.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("scroll", onScrollOrResize, true);
     window.addEventListener("resize", onScrollOrResize, true);
   } else {
+    document.removeEventListener("pointerdown", onPointerDown, true);
+    document.removeEventListener("pointermove", onPointerMove, true);
     document.removeEventListener("mousemove", onMouseMove, true);
     document.removeEventListener("click", onClick, true);
     document.removeEventListener("keydown", onKeyDown, true);

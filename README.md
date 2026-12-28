@@ -5,6 +5,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Chromium-MV3-0d7a77?style=flat-square" alt="Chromium MV3" />
   <img src="https://img.shields.io/badge/Firefox-142%2B-0d7a77?style=flat-square" alt="Firefox 142+" />
+  <img src="https://img.shields.io/badge/Firefox%20Android-142%2B-0d7a77?style=flat-square" alt="Firefox Android 142+" />
   <img src="https://img.shields.io/badge/TypeScript-5.7-1e2d3a?style=flat-square&logo=typescript&logoColor=2bb3ad" alt="TypeScript 5.7" />
   <img src="https://img.shields.io/badge/Vite-6-1e2d3a?style=flat-square&logo=vite&logoColor=2bb3ad" alt="Vite 6" />
   <img src="https://img.shields.io/badge/Vitest-2-1e2d3a?style=flat-square&logo=vitest&logoColor=2bb3ad" alt="Vitest 2" />
@@ -31,7 +32,7 @@
 
 ## Features
 
-- **Dual-browser MV3 support**: Runs on Chrome, Edge, and Brave using the Chrome DevTools Protocol (`chrome.debugger`) and Side Panel API, and on Firefox 142+ using `webRequest.filterResponseData` and the Sidebar API.
+- **Dual-browser & Android MV3 support**: Runs on Chrome, Edge, and Brave using the Chrome DevTools Protocol (`chrome.debugger`) and Side Panel API, on Firefox Desktop 142+ using `webRequest.filterResponseData` and the Sidebar API, and on Firefox for Android 142+ using a dedicated control tab with touch-first page cleaning and ZIP download fallback.
 - **Quick Snapshot and Interactive Record**: Take a single-click snapshot of a page or record continuously while clicking, scrolling, panning, and zooming so dynamically loaded assets are saved.
 - **Multi-page / multi-route capture**: Records multiple visited same-origin pages and SPA route changes in one session, writes extra routes under `pages/`, and rewrites internal cross-links in both directions.
 - **Ad and tracker filtering during capture**: Skips known ad, consent/CMP, analytics, session-replay, and captcha hosts at record and backfill time to keep exports smaller and prevent noisy console errors. Same-origin requests are never filtered.
@@ -51,7 +52,7 @@
 ## Prerequisites
 
 - **Node.js 20+** and **npm** (to build the extension from source)
-- **Chrome / Edge / Brave** or **Firefox 142+**
+- **Chrome / Edge / Brave**, **Firefox Desktop 142+**, or **Firefox for Android 142+**
 - **Python 3** (recommended) or **Node.js (`npx`)** to run the exported local HTTP server
 
 ## Installation
@@ -61,9 +62,10 @@
 Download the latest release assets from [GitHub Releases](https://github.com/FriedHange/LocalCopy/releases/latest):
 
 - **Chrome / Edge / Brave**: Download `localcopy-chrome-v*.zip`, extract it, open `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder.
-- **Firefox (142+)**:
-  - If the release includes `localcopy-firefox-signed-v*.xpi` (AMO-signed), open `about:addons`, click the gear icon -> **Install Add-on From File...**, and select the `.xpi` file for permanent installation.
-  - Otherwise, load `localcopy-firefox-v*.xpi` temporarily via `about:debugging#/runtime/this-firefox` -> **Load Temporary Add-on...**.
+- **Firefox (142+, Desktop & Android)**:
+  - If the release includes `localcopy-firefox-signed-v*.xpi` (AMO-signed), install it permanently on Desktop via `about:addons` -> gear icon -> **Install Add-on From File...**, or from AMO on Android.
+  - Otherwise on Desktop, load `localcopy-firefox-v*.xpi` temporarily via `about:debugging#/runtime/this-firefox` -> **Load Temporary Add-on...**.
+  - On Firefox for Android, tap **Extensions -> LocalCopy** to open the control tab, tap **View Page** to switch back to the target page while recording or cleaning, and export via **Download ZIP** (extract and serve on a desktop machine to view offline).
 - Verify checksums against `SHA256SUMS.txt` if desired.
 
 ### Option 2: Build From Source
@@ -86,12 +88,12 @@ This creates two ready-to-load unpacked extension folders (`dist/chrome/` and `d
 3. Click **Load unpacked** and select the `dist/chrome` folder.
 4. Pin **LocalCopy** if desired, then click its toolbar icon to open the side panel.
 
-#### Firefox (142+)
+#### Firefox (142+, Desktop & Android)
 
 1. Open `about:debugging#/runtime/this-firefox`.
 2. Click **Load Temporary Add-on...** and select `dist/firefox/manifest.json`.
-3. Open `about:addons`, select **LocalCopy** -> **Permissions**, and make sure access to all websites (`<all_urls>`) is allowed (or click **Grant Site Access** in the LocalCopy sidebar banner). This is required for network response capture and cross-origin asset backfill.
-4. Click the LocalCopy toolbar icon to toggle the sidebar.
+3. Open `about:addons`, select **LocalCopy** -> **Permissions**, and make sure access to all websites (`<all_urls>`) is allowed (or click **Grant Site Access** in the LocalCopy banner). This is required for network response capture and cross-origin asset backfill.
+4. On Desktop, click the LocalCopy toolbar icon to toggle the sidebar. On Firefox for Android, open **Extensions -> LocalCopy** to open the control tab (uses touch two-tap selection in **Clean Page** and automatic anchor fallback for **Download ZIP**).
 
 > Temporary add-ons in Firefox are unloaded when Firefox closes. Reload `dist/firefox/manifest.json` after restarting Firefox or rebuilding the project.
 

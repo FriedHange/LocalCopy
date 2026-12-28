@@ -81,6 +81,9 @@ function createManifest(target) {
         data_collection_permissions: {
           required: ["none"]
         }
+      },
+      gecko_android: {
+        strict_min_version: "142.0"
       }
     },
     icons,
@@ -136,6 +139,15 @@ function validateManifestFiles(outDir) {
     if (!Number.isFinite(minMajor) || minMajor < 142) {
       throw new Error(
         `Manifest validation failed in ${outDir}: gecko.strict_min_version must be >= 142.0 for data_collection_permissions`
+      );
+    }
+  }
+  const geckoAndroid = manifest.browser_specific_settings?.gecko_android;
+  if (geckoAndroid) {
+    const androidMinMajor = Number.parseInt(String(geckoAndroid.strict_min_version ?? "0"), 10);
+    if (!Number.isFinite(androidMinMajor) || androidMinMajor < 142) {
+      throw new Error(
+        `Manifest validation failed in ${outDir}: gecko_android.strict_min_version must be >= 142.0 for data_collection_permissions`
       );
     }
   }

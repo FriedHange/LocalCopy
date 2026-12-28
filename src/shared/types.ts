@@ -150,11 +150,19 @@ export interface FetchedAssetPayload {
   base64Body: string;
 }
 
+export interface TargetTabInfo {
+  tabId: number;
+  url: string;
+  title: string;
+}
+
 export interface BrowserCapabilities {
   browser: "chromium" | "firefox";
   engine: CaptureEngine;
   hasDirectoryPicker: boolean;
   hasAllUrlsPermission: boolean;
+  isAndroid?: boolean;
+  uiMode?: "sidepanel" | "sidebar" | "tab";
 }
 
 export interface SessionStatePayload {
@@ -184,7 +192,9 @@ export type RuntimeRequest =
   | { type: "UNDO_PICKED_ELEMENT"; tabId?: number }
   | { type: "RESTORE_PICKED_ELEMENTS"; tabId?: number }
   | { type: "GET_PICKER_STATE"; tabId?: number }
-  | { type: "PICKER_STATE_CHANGED"; active: boolean; removedCount: number };
+  | { type: "PICKER_STATE_CHANGED"; active: boolean; removedCount: number }
+  | { type: "GET_TARGET_TAB" }
+  | { type: "SWITCH_TO_TARGET_TAB"; tabId?: number };
 
 export type ContentRequest =
   | { type: "CAPTURE_DOM" }
@@ -203,4 +213,5 @@ export type RuntimeResponse<T = unknown> =
 export type PortMessage =
   | { type: "STATE_UPDATE"; payload: SessionStatePayload }
   | { type: "PICKER_UPDATE"; payload: PickerState }
+  | { type: "TARGET_TAB_UPDATE"; payload: TargetTabInfo | null }
   | { type: "ERROR"; error: string };

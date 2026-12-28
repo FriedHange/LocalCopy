@@ -100,4 +100,68 @@ describe("Shadow DOM, same-origin iframe traversal, and element picker", () => {
     expect(restored.removedCount).toBe(0);
     expect(document.getElementById("cookie-banner")).not.toBeNull();
   });
+
+  it("supports touch two-tap selection, scroll swipe ignore, and second-tap removal", () => {
+    document.body.innerHTML = `
+      <section id="wrapper">
+        <div id="ad-card"><button id="ad-btn">Dismiss</button></div>
+      </section>
+    `;
+    const adCard = document.getElementById("ad-card")!;
+    const adBtn = document.getElementById("ad-btn")!;
+    const origElementFromPoint = document.elementFromPoint;
+    Object.defineProperty(document, "elementFromPoint", {
+      value: () => adBtn,
+      configurable: true
+    });
+
+    const makePointerEvent = (type: string, x: number, y: number): Event => {
+      if (typeof PointerEvent === "function") {
+        return new PointerEvent(type, {
+          bubbles: true,
+          cancelable: true,
+          pointerType: "touch",
+          clientX: x,
+          clientY: y
+        });
+      }
+      const ev = new MouseEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        clientX: x,
+        clientY: y
+      });
+      Object.defineProperty(ev, "pointerType", { value: "touch" });
+      return ev;
+    };
+
+    try {
+      toggleElementPicker(true);
+
+      // Scroll swipe (>10px) must not select or delete.
+      adBtn.dispatchEvent(makePointerEvent("pointerdown", 10, 10));
+      adBtn.dispatchEvent(makePointerEvent("pointermove", 10, 40));
+      adBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: 10, clientY: 40 }));
+      expect(getPickerState().removedCount).toBe(0);
+      expect(document.getElementById("ad-btn")).not.toBeNull();
+
+      // First tap selects & highlights without removing.
+      adBtn.dispatchEvent(makePointerEvent("pointerdown", 20, 20));
+      adBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
+      expect(getPickerState().removedCount).toBe(0);
+      expect(document.getElementById("ad-btn")).not.toBeNull();
+
+      // Expand to parent with ArrowUp, then second tap inside removes the parent container.
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+      adCard.dispatchEvent(makePointerEvent("pointerdown", 20, 20));
+      adBtn.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, clientX: 20, clientY: 20 }));
+      expect(getPickerState().removedCount).toBe(1);
+      expect(document.getElementById("ad-card")).toBeNull();
+    } finally {
+      Object.defineProperty(document, "elementFromPoint", {
+        value: origElementFromPoint,
+        configurable: true
+      });
+    }
+  });
 });

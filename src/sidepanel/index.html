@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="light dark" />
     <title>LocalCopy</title>
     <link rel="stylesheet" href="./styles.css" />
@@ -23,6 +23,16 @@
         </div>
         <span class="status-badge" id="status-badge" data-status="idle">Idle</span>
       </header>
+
+      <div class="target-bar" id="target-tab-bar" hidden>
+        <div class="target-bar-copy">
+          <span class="target-bar-label">Target Page</span>
+          <strong class="target-bar-host" id="target-tab-host">No web page tab open</strong>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" id="switch-to-page-btn">
+          View Page
+        </button>
+      </div>
 
       <div class="notice notice-warn" id="permission-banner" hidden>
         <div class="notice-body">

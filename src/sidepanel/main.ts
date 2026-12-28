@@ -15,12 +15,18 @@ import {
   type PrepareExportPayload,
   type RuntimeRequest,
   type RuntimeResponse,
-  type SessionStatePayload
+  type SessionStatePayload,
+  type TargetTabInfo
 } from "../shared/types";
 
 const OPTIONS_KEY = "localcopy_export_options";
 const MODE_KEY = "localcopy_capture_mode";
 const PANEL_PORT_NAME = "localcopy-panel";
+
+const urlParams = new URLSearchParams(window.location.search);
+const initialTargetTabId = Number(urlParams.get("targetTabId")) || undefined;
+let isTabMode = urlParams.get("mode") === "tab";
+let targetTab: TargetTabInfo | null = null;
 
 let captureMode: CaptureMode = "interactive";
 let exportOptions: ExportOptions = { ...DEFAULT_EXPORT_OPTIONS };
@@ -39,6 +45,9 @@ const el = <T extends HTMLElement>(id: string): T => {
 
 const engineLabel = el<HTMLElement>("engine-label");
 const statusBadge = el<HTMLElement>("status-badge");
+const targetTabBar = el<HTMLElement>("target-tab-bar");
+const targetTabHost = el<HTMLElement>("target-tab-host");
+const switchToPageBtn = el<HTMLButtonElement>("switch-to-page-btn");
 const permissionBanner = el<HTMLElement>("permission-banner");
 const grantPermissionBtn = el<HTMLButtonElement>("grant-permission-btn");
 
@@ -184,19 +193,50 @@ function renderPickerState(next: PickerState): void {
   pickerRestoreBtn.disabled = busy || pickerState.removedCount === 0;
 }
 
+function getPreferredTabId(): number | undefined {
+  return currentSession?.tabId ?? targetTab?.tabId ?? initialTargetTabId;
+}
+
+function renderTargetTab(): void {
+  targetTabBar.hidden = !isTabMode;
+  if (!isTabMode) return;
+  if (targetTab?.url) {
+    targetTabHost.textContent = formatHost(targetTab.url);
+    targetTabHost.title = targetTab.url;
+    switchToPageBtn.disabled = false;
+  } else if (currentSession?.url) {
+    targetTabHost.textContent = formatHost(currentSession.url);
+    targetTabHost.title = currentSession.url;
+    switchToPageBtn.disabled = false;
+  } else {
+    targetTabHost.textContent = "No web page tab open";
+    targetTabHost.title = "";
+    switchToPageBtn.disabled = true;
+  }
+}
+
 function renderCapabilities(): void {
   const dirPickerAvailable = hasDirectoryPicker();
   if (capabilities) {
-    engineLabel.textContent =
-      capabilities.browser === "firefox" ? "Firefox WebRequest" : "Chromium CDP";
+    if (capabilities.isAndroid) {
+      isTabMode = true;
+      engineLabel.textContent = "Firefox Android";
+    } else {
+      if (capabilities.uiMode === "tab") isTabMode = true;
+      engineLabel.textContent =
+        capabilities.browser === "firefox" ? "Firefox WebRequest" : "Chromium CDP";
+    }
     permissionBanner.hidden =
       capabilities.browser !== "firefox" || capabilities.hasAllUrlsPermission;
   }
 
+  renderTargetTab();
   exportFolderBtn.disabled = !dirPickerAvailable || busy;
   folderHint.hidden = dirPickerAvailable;
-
   if (!dirPickerAvailable) {
+    folderHint.textContent = capabilities?.isAndroid
+      ? "Direct folder picking is unavailable on Android. Download the ZIP archive and extract it locally."
+      : "Direct folder picking is unavailable in Firefox. Download the ZIP archive and extract it locally.";
     exportFolderBtn.classList.remove("btn-primary");
     exportFolderBtn.classList.add("btn-secondary");
     exportZipBtn.classList.remove("btn-secondary");
@@ -251,6 +291,7 @@ function renderSessionState(state: SessionStatePayload): void {
   autoLoadBtn.disabled = autoLoading ? false : busy || !recording;
   exportZipBtn.disabled = busy || !currentSession;
   exportFolderBtn.disabled = busy || !hasDirectoryPicker() || !currentSession;
+  renderTargetTab();
 
   if (state.lastError) {
     setFeedback(state.lastError, true);
@@ -398,6 +439,16 @@ function bindEvents(): void {
     void savePreferences();
   });
 
+  switchToPageBtn.addEventListener("click", async () => {
+    const res = await sendRuntime<{ tabId: number }>({
+      type: "SWITCH_TO_TARGET_TAB",
+      tabId: getPreferredTabId()
+    });
+    if (!res.ok) {
+      setFeedback(res.error, true);
+    }
+  });
+
   grantPermissionBtn.addEventListener("click", async () => {
     const granted = await requestAllUrlsPermission();
     if (capabilities) capabilities.hasAllUrlsPermission = granted;
@@ -414,9 +465,15 @@ function bindEvents(): void {
     setFeedback("");
     try {
       const isRecording = currentSession?.status === "recording";
+      const targetTabId = getPreferredTabId();
       const res = await sendRuntime<SessionStatePayload>({
         type: isRecording ? "STOP_RECORDING" : "START_RECORDING",
-        ...(isRecording ? {} : { filterTrackers: exportOptions.filterTrackers })
+        ...(isRecording
+          ? {}
+          : {
+              tabId: targetTabId,
+              filterTrackers: exportOptions.filterTrackers
+            })
       });
       if (!res.ok) {
         if (res.code === "MISSING_HOST_PERMISSION" && capabilities) {
@@ -429,7 +486,9 @@ function bindEvents(): void {
         setFeedback(
           isRecording
             ? "Recording stopped. Ready to export."
-            : "Recording active. Loading current page assets; browse or run Auto-Load to capture more."
+            : isTabMode
+              ? "Recording active. Tap View Page to browse, then return here to export."
+              : "Recording active. Loading current page assets; browse or run Auto-Load to capture more."
         );
       }
     } finally {
@@ -485,6 +544,7 @@ function bindEvents(): void {
     try {
       const res = await sendRuntime<SessionStatePayload>({
         type: "QUICK_SNAPSHOT",
+        tabId: getPreferredTabId(),
         autoLoadLazy: exportOptions.autoLoadLazy,
         filterTrackers: exportOptions.filterTrackers
       });
@@ -524,15 +584,22 @@ function bindEvents(): void {
 
   pickerToggleBtn.addEventListener("click", async () => {
     if (busy) return;
+    const tabId = getPreferredTabId();
     const res = await sendRuntime<PickerState>({
       type: "TOGGLE_ELEMENT_PICKER",
-      active: !pickerState.active
+      active: !pickerState.active,
+      tabId
     });
     if (!res.ok) {
       setFeedback(res.error, true);
       return;
     }
     renderPickerState(res.data);
+    if (isTabMode && res.data.active) {
+      await sendRuntime({ type: "SWITCH_TO_TARGET_TAB", tabId });
+      setFeedback("Picker active on page. Tap to highlight, tap again or use Remove, then return here.");
+      return;
+    }
     setFeedback(
       res.data.active
         ? "Picker active. Click any banner or overlay to remove it (Esc to finish)."
@@ -543,13 +610,19 @@ function bindEvents(): void {
   });
 
   pickerUndoBtn.addEventListener("click", async () => {
-    const res = await sendRuntime<PickerState>({ type: "UNDO_PICKED_ELEMENT" });
+    const res = await sendRuntime<PickerState>({
+      type: "UNDO_PICKED_ELEMENT",
+      tabId: getPreferredTabId()
+    });
     if (res.ok) renderPickerState(res.data);
     else setFeedback(res.error, true);
   });
 
   pickerRestoreBtn.addEventListener("click", async () => {
-    const res = await sendRuntime<PickerState>({ type: "RESTORE_PICKED_ELEMENTS" });
+    const res = await sendRuntime<PickerState>({
+      type: "RESTORE_PICKED_ELEMENTS",
+      tabId: getPreferredTabId()
+    });
     if (res.ok) {
       renderPickerState(res.data);
       setFeedback("Restored all removed elements.");
@@ -571,6 +644,9 @@ function connectKeepAlivePort(): void {
         renderSessionState(message.payload);
       } else if (message?.type === "PICKER_UPDATE") {
         renderPickerState(message.payload);
+      } else if (message?.type === "TARGET_TAB_UPDATE") {
+        targetTab = message.payload;
+        renderTargetTab();
       } else if (message?.type === "ERROR") {
         setFeedback(message.error, true);
       }
@@ -595,12 +671,21 @@ async function init(): Promise<void> {
     renderCapabilities();
   }
 
+  const targetRes = await sendRuntime<TargetTabInfo | null>({ type: "GET_TARGET_TAB" });
+  if (targetRes.ok) {
+    targetTab = targetRes.data;
+    renderTargetTab();
+  }
+
   const stateRes = await sendRuntime<SessionStatePayload>({ type: "GET_SESSION_STATE" });
   if (stateRes.ok) {
     renderSessionState(stateRes.data);
   }
 
-  const pickerRes = await sendRuntime<PickerState>({ type: "GET_PICKER_STATE" });
+  const pickerRes = await sendRuntime<PickerState>({
+    type: "GET_PICKER_STATE",
+    tabId: getPreferredTabId()
+  });
   if (pickerRes.ok) {
     renderPickerState(pickerRes.data);
   }

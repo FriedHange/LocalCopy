@@ -278,4 +278,34 @@ describe("exporter", () => {
       parseSpy.mockRestore();
     }
   });
+
+  it("exportToZip falls back to anchor download when downloads.download fails and rethrows cancel", async () => {
+    const createUrlSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:localcopy-test");
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+
+    const downloadMock = vi.fn().mockRejectedValueOnce(new Error("downloads.download is not supported"));
+    vi.stubGlobal("browser", { downloads: { download: downloadMock } });
+
+    try {
+      vi.resetModules();
+      const { exportToZip } = await import("../src/core/exporter");
+      const files = new Map<string, Uint8Array>([["index.html", new TextEncoder().encode("<h1>Hi</h1>")]]);
+
+      const filename = await exportToZip(files, "saved-android");
+      expect(filename).toBe("saved-android.zip");
+      expect(downloadMock).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+
+      downloadMock.mockRejectedValueOnce(new Error("Download canceled by the user"));
+      await expect(exportToZip(files, "saved-android")).rejects.toThrow(/cancel/i);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.resetModules();
+      createUrlSpy.mockRestore();
+      revokeSpy.mockRestore();
+      clickSpy.mockRestore();
+    }
+  });
 });
