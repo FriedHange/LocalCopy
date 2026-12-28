@@ -77,7 +77,7 @@ function createManifest(target) {
     browser_specific_settings: {
       gecko: {
         id: "localcopy@localcopy.dev",
-        strict_min_version: "140.0",
+        strict_min_version: "142.0",
         data_collection_permissions: {
           required: ["none"]
         }
@@ -130,6 +130,12 @@ function validateManifestFiles(outDir) {
     if (!Array.isArray(req) || req.length === 0) {
       throw new Error(
         `Manifest validation failed in ${outDir}: missing browser_specific_settings.gecko.data_collection_permissions.required`
+      );
+    }
+    const minMajor = Number.parseInt(String(gecko.strict_min_version ?? "0"), 10);
+    if (!Number.isFinite(minMajor) || minMajor < 142) {
+      throw new Error(
+        `Manifest validation failed in ${outDir}: gecko.strict_min_version must be >= 142.0 for data_collection_permissions`
       );
     }
   }
